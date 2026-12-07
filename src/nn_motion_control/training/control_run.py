@@ -16,7 +16,10 @@ import math
 import os
 import time
 from datetime import datetime
+from typing import cast
 
+import h5py
+import numpy as np
 import torch
 
 from nn_motion_control.control.closed_loop import step_reference
@@ -27,6 +30,7 @@ from nn_motion_control.control.config import (
     build_policy,
     build_sensor,
 )
+from nn_motion_control.control.disturbance import DisturbanceSpectrum
 from nn_motion_control.control.pid import PidGains
 from nn_motion_control.control.resource import score_controller
 from nn_motion_control.control.trajectories import (
@@ -39,6 +43,7 @@ from nn_motion_control.control.trajectories import (
 from nn_motion_control.control.workspace import (
     DEFAULT_MARGIN,
     HOLD_FRACTION,
+    MeasuredStage,
     StageModel,
     WorkspaceLimits,
     WorkspaceReference,
@@ -47,12 +52,14 @@ from nn_motion_control.core.checkpoints import load_checkpoint_bundle
 from nn_motion_control.core.config import RunConfiguration
 from nn_motion_control.core.precision import strict_float32
 from nn_motion_control.core.seeding import seed_everything
+from nn_motion_control.data.device_loader import RolloutWindowLoader
 from nn_motion_control.plant.plant import (
     Plant,
     RolloutLayout,
     rollout_splits_from_config,
 )
 from nn_motion_control.training.control import ControlTrainer
+from nn_motion_control.training.hold_selection import HoldScorer, hold_seeds
 from nn_motion_control.training.logging_setup import ModelLogger
 from nn_motion_control.training.preflight import (
     FAIL,
@@ -70,6 +77,15 @@ PREFLIGHT_MODES = ("enforce", "warn", "off")
 
 # Rollout horizon (steps) used when the config omits 'horizon'.
 DEFAULT_HORIZON = 32
+# Hold selection's defaults: seeds per side of rest, hold length (s), the
+# distance from rest (position unit) that counts as far, and the noise seed.
+HOLD_SELECTION_ROWS = 32
+HOLD_SELECTION_SECONDS = 1.0
+HOLD_SELECTION_RADIUS = 20_000.0
+HOLD_SELECTION_SEED = 7026
+# Largest condition number of the hold fit's design, columns scaled to unit
+# spread, before the seeds are judged unable to determine the gain.
+MAX_HOLD_FIT_CONDITION = 1e4
 
 
 def make_reference_gen(
@@ -270,6 +286,12 @@ def warm_start(
     weights start at zero, so the net behaves as the saved one until
     training moves them. The feature normalisation travels with the
     weights, so the warm-started net keeps the scales it was trained with.
+    The config may likewise add the true integral tap to a controller saved
+    without one. With 'hold_feedforward' it may also drop the absolute
+    inputs in DROPPABLE_FEATURES, the net then behaving as the saved one
+    with them at rest, and replace 'command' with 'command_residual', which
+    takes its weights: a net that holds by repeating its last command does
+    the same about the hold.
     """
 
     bundle = load_checkpoint_bundle(path, "cpu", weights_only=False)
@@ -285,16 +307,38 @@ def warm_start(
     found = {k: bundle.get(k) for k in expected}
     if isinstance(found["safe_range"], torch.Tensor):
         found["safe_range"] = found["safe_range"].tolist()
-    old_features = list(bundle.get("features", []))
-    added = [f for f in config.features if f not in old_features]
+    old_features = [str(f) for f in bundle.get("features", [])]
+    renamed = _renamed_features(old_features, list(config.features))
+    carried = [renamed.get(f, f) for f in old_features]
+    added = [f for f in config.features if f not in carried]
+    dropped = [
+        f for f in old_features if renamed.get(f, f) not in config.features
+    ]
+    old_gain = bundle.get("integral_gain")
+    adds_integral = old_gain is None and config.integral_gain is not None
+    hold = bool(getattr(config, "hold_feedforward", False))
+    if bundle.get("hold_feedforward", False) and not hold:
+        raise ValueError(
+            f"Cannot warm-start from {path}: it has a hold feedforward the "
+            "config does not ask for"
+        )
+    if dropped and (not hold or set(dropped) - set(DROPPABLE_FEATURES)):
+        raise ValueError(
+            f"Cannot warm-start from {path}: it would drop {dropped}, only "
+            f"{list(DROPPABLE_FEATURES)} may go, and only with "
+            "hold_feedforward"
+        )
     if (
         found != expected
-        or [f for f in config.features if f in old_features] != old_features
+        or [f for f in config.features if f in carried]
+        != [f for f in carried if f in config.features]
+        or (old_gain is not None and old_gain != config.integral_gain)
     ):
         raise ValueError(
             f"Cannot warm-start from {path}: it is {found} with features "
-            f"{old_features}, the config asks for {expected} with features "
-            f"{list(config.features)}"
+            f"{old_features} and integral gain {old_gain}, the config asks "
+            f"for {expected} with features {list(config.features)} and "
+            f"integral gain {config.integral_gain}"
         )
     retrained = {
         "quant": (
@@ -311,21 +355,117 @@ def warm_start(
         if old != new:
             logger.info("Warm start changes %s from %s to %s", key, old, new)
     state = bundle["model_state_dict"]
-    if added:
+    if "hold_gain" in state:
+        logger.info(
+            "Warm start keeps the saved hold gain %s over the fitted one",
+            np.array2string(state["hold_gain"].cpu().numpy(), precision=6),
+        )
+    if added or dropped or renamed or adds_integral:
         state = _widen_inputs(
             state,
             net.state_dict(),
-            _input_slots(old_features, config),
-            _input_slots(list(config.features), config),
+            _input_slots(carried, config, old_gain is not None),
+            _input_slots(
+                list(config.features), config, config.integral_gain is not None
+            ),
         )
-        logger.info("Warm start adds input features %s at zero weight", added)
+        logger.info(
+            "Warm start adds input features %s%s at zero weight, drops %s "
+            "and carries %s",
+            added,
+            " and the integral tap" if adds_integral else "",
+            dropped,
+            renamed,
+        )
     net.load_state_dict(state)
     logger.info("Warm-started the controller from %s", path)
 
 
-def _input_slots(features: list[str], config: ControllerConfig) -> list[str]:
-    # Axis-major input layout: per axis its features, then integrator taps.
+def measured_frf(
+    path: str, axes: tuple[str, ...], servo_rate_hz: float, device: str
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    The dataset's measured FRF lines below the servo Nyquist frequency [F]
+    (Hz) and H [F, A, A] (position per command, output by driven axis).
+    """
+
+    with h5py.File(path, "r") as f:
+        freqs = np.asarray(cast(h5py.Dataset, f[f"frf/{axes[0]}/freqs"])[()])
+        h = np.stack(
+            [
+                np.asarray(cast(h5py.Dataset, f[f"frf/{a}/H"])[()]).T
+                for a in axes
+            ],
+            axis=2,
+        )
+    keep = freqs < servo_rate_hz / 2
+
+    return (
+        torch.tensor(freqs[keep], dtype=torch.float32, device=device),
+        torch.tensor(h[keep], dtype=torch.complex64, device=device),
+    )
+
+
+# Absolute inputs a warm start may drop once the hold feedforward carries
+# the position-dependent command.
+DROPPABLE_FEATURES = ("position", "reference")
+
+
+def _renamed_features(old: list[str], new: list[str]) -> dict[str, str]:
+    # The old command input carried onto the residual one.
+    if "command" in old and "command_residual" in new and "command" not in new:
+        return {"command": "command_residual"}
+
+    return {}
+
+
+def fit_hold_gain(plant: Plant, frames: torch.Tensor) -> torch.Tensor:
+    """
+    The hold feedforward [A, A], command per position unit, from the seed
+    frames [N, F] the stage was holding still at: a least-squares fit of
+    each held command to its position. The fit has an offset, dropped from
+    the gain so a zero reference stays a zero command, and logged with the
+    fit residual.
+    """
+
+    position, _ = plant.seed_state(frames[:, :, None])
+    command = plant.seed_command(frames[:, :, None])
+    design = torch.cat([position, torch.ones_like(position[:, :1])], dim=1)
+    design, command = design.cpu().double(), command.cpu().double()
+    spread = design[:, :-1].std(dim=0)
+    scaled = design / torch.cat([spread, torch.ones(1, dtype=design.dtype)])
+    condition = float(torch.linalg.cond(scaled))
+    if not condition < MAX_HOLD_FIT_CONDITION:
+        raise ValueError(
+            f"The hold fit is degenerate (condition {condition:.3g}), the "
+            f"seeds' position spread is {spread.tolist()}"
+        )
+    solution = torch.linalg.lstsq(design, command).solution  # [A + 1, A]
+    residual = (design @ solution - command).pow(2).mean(dim=0).sqrt()
+    gain = solution[:-1].T
+    logger.info(
+        "Hold feedforward from %d seeds (position spread %s, condition "
+        "%.3g): gain %s per position unit, dropped offset %s, fit residual "
+        "RMS %s (command units)",
+        len(frames),
+        np.array2string(spread.numpy(), precision=0),
+        condition,
+        np.array2string(gain.numpy(), precision=6),
+        np.array2string(solution[-1].numpy(), precision=2),
+        np.array2string(residual.numpy(), precision=2),
+    )
+
+    return gain.float()
+
+
+def _input_slots(
+    features: list[str], config: ControllerConfig, integral: bool
+) -> list[str]:
+    # Axis-major input layout: per axis its features, the EMA taps, then
+    # the integral.
     taps = [f"tap{i}" for i in range(len(config.integral_lambdas))]
+    if integral:
+        taps.append("integral")
 
     return [
         f"{axis}:{name}" for axis in config.axes for name in features + taps
@@ -336,9 +476,10 @@ def _widen_inputs(
     old: dict, fresh: dict, old_slots: list[str], new_slots: list[str]
 ) -> dict:
     """
-    The saved state laid onto a wider input layout: each saved input column
+    The saved state laid onto a new input layout: each saved input column
     moves to its slot, new slots take zero weight and the fresh net's
-    normalisation.
+    normalisation. A saved column with no slot is dropped at a raw input of
+    zero, its normalised offset folded into the first bias.
     """
 
     out = dict(old)
@@ -349,6 +490,15 @@ def _widen_inputs(
     weight = torch.zeros_like(fresh["linears.0.weight"])
     weight[:, known] = old["linears.0.weight"].to(dev)[:, index[known]]
     out["linears.0.weight"] = weight
+    kept = set(index[known].tolist())
+    gone = [i for i in range(len(old_slots)) if i not in kept]
+    if gone:
+        cols = torch.tensor(gone, device=dev)
+        w = old["linears.0.weight"].to(dev)[:, cols]
+        at_zero = (
+            -old["feat_mean"].to(dev)[cols] / old["feat_std"].to(dev)[cols]
+        )
+        out["linears.0.bias"] = old["linears.0.bias"].to(dev) + w @ at_zero
 
     for key in ("feat_mean", "feat_std"):
         merged = fresh[key].clone()
@@ -427,18 +577,42 @@ class ControlRun:
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
 
         plant = self._load_plant()
+        full_plant = plant
+        # The stability penalty linearises the loop on the plant's linear
+        # path when it has one: cheap, and exactly a linear loop.
+        stability_plant = (
+            plant.linear_only()
+            if getattr(plant.model, "linear_skip", None) is not None
+            else plant
+        )
+        if self.config.training.get("linear_plant", False):
+            # Train on the identified linear stage alone: rollouts are
+            # cheap and their gradients do not compound chaotically.
+            plant = stability_plant
         loaders = self._build_loaders()
         # Normalise the controller's raw physical inputs with the
         # plant's fitted stats.
         feat_mean, feat_std = plant.feature_stats(
             self.config.features,
-            n_integral=len(self.config.integral_lambdas),
+            n_integral=self.config.n_taps,
             n_state=self.config.n_state,
             error_scale=self.config.error_scale,
         )
-        net = build_controller_net(self.config, feat_mean, feat_std).to(
-            self.device
-        )
+        if self.config.integral_limit is not None:
+            # The integral spans +-its limit, not the error's scale: at the
+            # error scale a wound-up sum would be hundreds of sigma and
+            # swamp the first layer.
+            column = len(self.config.features) + self.config.n_taps - 1
+            feat_std = feat_std.clone()
+            feat_std[:, column] = self.config.integral_limit
+        hold_gain = None
+        if self.config.hold_feedforward:
+            if not isinstance(loaders.trn_loader, RolloutWindowLoader):
+                raise ValueError("Hold_feedforward needs rollout seeds")
+            hold_gain = fit_hold_gain(plant, loaders.trn_loader.last_frames())
+        net = build_controller_net(
+            self.config, feat_mean, feat_std, hold_gain
+        ).to(self.device)
         if self.config.init_checkpoint:
             warm_start(net, self.config, self.config.init_checkpoint)
         policy = build_policy(self.config, net)
@@ -474,6 +648,33 @@ class ControlRun:
                 "growth_min_horizon": int,
                 "row_error_cap": float,
                 "row_grad_bound": float,
+                "stability_weight": float,
+                "stability_rows": int,
+                "stability_radius": float,
+                "stability_relative": bool,
+                "stability_gated_curriculum": bool,
+                "stability_modes": int,
+                "curriculum_start_stage": int,
+                "gate_hold_error": float,
+                "equilibrium_weight": float,
+                "late_hold_fraction": float,
+                "late_hold_steps": int,
+                "hf_weight": float,
+                "hf_relative": bool,
+                "hf_holds_only": bool,
+                "hf_cutoff_hz": float,
+                "gate_command_std": float,
+                "gate_family_factor": float,
+                "gate_family_floor": float,
+                "rollback_factor": float,
+                "rollback_lr_factor": float,
+                "robust_weight": float,
+                "robust_peak_db": float,
+                "robust_rows": int,
+                "robust_relative": bool,
+                "gate_peak_sensitivity_db": float,
+                "gate_radius": float,
+                "lr_warmup_steps": int,
             },
         )
 
@@ -493,6 +694,19 @@ class ControlRun:
             ),
             sensor=sensor,
             actuator=actuator,
+            stability_plant=stability_plant,
+            hold_scorer=self._hold_scorer(full_plant, loaders.val_loader),
+            robust_frf=(
+                measured_frf(
+                    self.plant_config.datafile_dir,
+                    tuple(self.config.axes),
+                    self.config.servo_rate_hz,
+                    self.device,
+                )
+                if float(train.get("robust_weight", 0.0)) > 0
+                or train.get("gate_peak_sensitivity_db") is not None
+                else None
+            ),
             seed_curriculum=(
                 None
                 if seeds is None
@@ -591,6 +805,42 @@ class ControlRun:
         self.plant_config = RunConfiguration(self.config.plant_config_path)
         return Plant.from_checkpoint(
             self.plant_config, self.config.plant_checkpoint, self.device
+        )
+
+    def _hold_scorer(self, plant: Plant, val_loader) -> HoldScorer | None:
+        """
+        The noisy-hold scorer the config's 'hold_selection' asks for, on the
+        full plant (not the linear path training may use), or None.
+        """
+
+        spec = self.config.training.get("hold_selection")
+        if spec is None:
+            return None
+        if not isinstance(val_loader, RolloutWindowLoader):
+            raise ValueError("Hold selection needs rollout seeds")
+        rows = int(spec.get("rows", HOLD_SELECTION_ROWS))
+        seconds = float(spec.get("seconds", HOLD_SELECTION_SECONDS))
+        warmups = hold_seeds(
+            val_loader,
+            plant,
+            rows,
+            float(spec.get("origin_radius", HOLD_SELECTION_RADIUS)),
+        )
+        spectrum = DisturbanceSpectrum.from_capture(
+            self.config.resolve_path(str(spec["noise_capture"])),
+            MeasuredStage.from_dataset(
+                self.plant_config.datafile_dir, tuple(self.config.axes)
+            ),
+            self.config.servo_rate_hz,
+            len(self.config.axes),
+        )
+
+        return HoldScorer(
+            plant,
+            warmups,
+            int(round(seconds * self.config.servo_rate_hz)),
+            spectrum,
+            int(spec.get("seed", HOLD_SELECTION_SEED)),
         )
 
     def _build_loaders(self):

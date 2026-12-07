@@ -6,6 +6,7 @@ import json
 import math
 
 import numpy as np
+import pytest
 import torch
 
 from nn_motion_control.control.pid import PandaPID, PidGains
@@ -52,9 +53,20 @@ def test_pid_terms_follow_the_block(tmp_path):
     assert out == round(0.004 * 90 - 0.9 * 10 + 0.00196 * 1000)
 
 
-def test_pid_integrates_only_while_the_setpoint_moves(tmp_path):
-    pid = _pid(tmp_path, KP_I=0.0, KPFF1_I=0.0, KV_I=0.0, KVFF_I=0.0)
+def _integral_only(tmp_path, gate):
+    path = tmp_path / "manifest.json"
+    gains = {**GAINS, "KP_I": 0.0, "KPFF1_I": 0.0, "KV_I": 0.0, "KVFF_I": 0.0}
+    path.write_text(json.dumps({"pid": {"gains": gains}}))
+    pid = PandaPID(
+        PidGains.from_manifest(path), torch.ones(1), integral_gate=gate
+    )
     pid.reset(1, "cpu")
+
+    return pid
+
+
+def test_pid_moving_gate_integrates_only_while_the_setpoint_moves(tmp_path):
+    pid = _integral_only(tmp_path, "moving")
     _step(pid, 0.0, 0.0)
     held = out = float("nan")
 
@@ -69,6 +81,33 @@ def test_pid_integrates_only_while_the_setpoint_moves(tmp_path):
         out = _step(pid, float(k), -1e4)
         total += 0.0002 * (k + 1e4)
     assert math.isclose(out, round(total), abs_tol=1.0)
+
+
+def test_pid_rejects_an_unknown_gate(tmp_path):
+    with pytest.raises(ValueError, match="Integral_gate"):
+        _integral_only(tmp_path, "sometimes")
+
+
+def test_pid_integrates_on_a_hold_as_the_c_does(tmp_path):
+    pid = _integral_only(tmp_path, "always")
+    _step(pid, 0.0, 0.0)
+    out = float("nan")
+
+    for _ in range(10):
+        out = _step(pid, 0.0, -1e4)  # a held setpoint, 10 um of error
+    assert math.isclose(out, round(10 * 0.0002 * 1e4), abs_tol=1.0)
+
+
+def test_pid_still_gate_freezes_while_moving(tmp_path):
+    pid = _integral_only(tmp_path, "still")
+    _step(pid, 0.0, 0.0)
+    moving = float("nan")
+
+    for k in range(1, 11):
+        # A moving setpoint: only the acceleration feedforward's first
+        # step, the integral stays frozen.
+        moving = _step(pid, float(k), -1e4)
+    assert moving == 0.0
 
 
 def test_pid_takes_over_bumplessly(tmp_path):

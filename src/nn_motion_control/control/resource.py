@@ -19,6 +19,8 @@ from dataclasses import dataclass
 # reference - position and velocity_error is reference_velocity -
 # velocity (all synthesised at run time). command is the controller's own
 # previous output, which lets it hold any level and form an incremental law.
+# command_residual is that output less the hold feedforward at the current
+# reference, the same at every hold.
 ALLOWED_FEATURES: tuple[str, ...] = (
     "position",
     "velocity",
@@ -27,6 +29,7 @@ ALLOWED_FEATURES: tuple[str, ...] = (
     "error",
     "velocity_error",
     "command",
+    "command_residual",
 )
 
 

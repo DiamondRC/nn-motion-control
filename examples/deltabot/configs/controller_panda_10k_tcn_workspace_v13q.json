@@ -1,0 +1,110 @@
+{
+  "model_name": "deltabot_panda_10k_controller_tcn_workspace_v13q",
+  "system": "../system_panda_10k.toml",
+  "run": {
+    "out_dir": "../runs",
+    "seed": 42,
+    "init_checkpoint": "../runs/frozen/deltabot_panda_10k_controller_ws_v13p_stage12.pth"
+  },
+  "plant": "champion:plant",
+  "controller": {
+    "features": ["position", "velocity", "reference", "reference_velocity", "error", "command"],
+    "integral_taus": [0.002, 0.006, 0.015],
+    "integral_time_s": 0.01,
+    "integral_limit": 5000.0,
+    "integral_output_gain": 0.0002,
+    "hidden": [128, 128],
+    "quant": [
+      {
+        "weight_bits": 16,
+        "act_bits": 48
+      },
+      {
+        "weight_bits": 16,
+        "act_bits": 24
+      },
+      {
+        "weight_bits": 16,
+        "act_bits": 24
+      }
+    ],
+    "servo_rate_hz": 10000,
+    "training": {
+      "horizon": 5000,
+      "curriculum_start": 24,
+      "curriculum_ramp": 60,
+      "tracking_weight": 1.0,
+      "velocity_weight": 0.0,
+      "effort_weight": 0.001,
+      "rate_weight": 10.0,
+      "huber_delta": 100.0,
+      "reference": {
+        "kind": "workspace",
+        "margin": 100000.0,
+        "amplitude": [10.0, 1000000.0],
+        "frequency_hz": [0.5, 300.0],
+        "amplitude_curriculum": {
+          "start": 1000.0,
+          "epochs": 20
+        },
+        "weights": {
+          "hold": 4.0
+        }
+      },
+      "seed_quiescence": {
+        "max_dac_ripple": 10.0,
+        "max_pos_ripple": 1500.0,
+        "max_speed_per_s": 20000.0,
+        "speed_window": 1000,
+        "origin_radius": 20000.0,
+        "off_origin_fraction": 0.5
+      },
+      "start_stride": 64,
+      "val_start_stride": 16,
+      "val_horizon": 10000,
+      "growth_weight": 0.0,
+      "growth_perturb": 200.0,
+      "growth_fraction": 0.25,
+      "growth_tail": 0.5,
+      "growth_min_horizon": 500,
+      "training_dtype": "float32",
+      "seed_curriculum": {
+        "start": 2000.0,
+        "epochs": 20
+      },
+      "pid_baseline": "../../../data/runs/campaign/20261016-142922/closed_loop/drive_x/20261016-151422/manifest.json",
+      "linear_plant": true,
+      "stability_weight": 10.0,
+      "stability_rows": 32,
+      "stability_radius": 0.9995,
+      "gate_radius": 0.9997,
+      "stability_relative": true,
+      "stability_gated_curriculum": true,
+      "stability_modes": 16,
+      "row_grad_bound": 1000000.0,
+      "gate_hold_error": 200.0,
+      "curriculum_start_stage": 13,
+      "late_hold_fraction": 0.5,
+      "late_hold_steps": 8000,
+      "hf_weight": 1000.0,
+      "hf_holds_only": true,
+      "gate_command_std": 20.0,
+      "gate_family_factor": 2.0,
+      "gate_family_floor": 100.0,
+      "rollback_factor": 5.0,
+      "rollback_lr_factor": 0.5,
+      "robust_weight": 50.0,
+      "robust_peak_db": 6.0,
+      "robust_rows": 16,
+      "gate_peak_sensitivity_db": 14.0
+    },
+    "batch_size": 64,
+    "max_epochs": 60,
+    "patience": 20,
+    "min_delta": 0.001,
+    "learning_rate": 0.00003,
+    "optimiser": "Adam",
+    "error_scale": 100.0,
+    "error_clip": 50000.0
+  }
+}

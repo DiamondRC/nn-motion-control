@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
@@ -30,9 +30,20 @@ from nn_motion_control.control.config import (
     build_actuator,
     build_sensor,
 )
-from nn_motion_control.control.pid import PandaPID, PidGains
+from nn_motion_control.control.disturbance import (
+    CommandDisturbance,
+    DisturbanceSpectrum,
+    NoisySensor,
+)
+from nn_motion_control.control.linear import (
+    LinearDesign,
+    LinearPolicy,
+    is_linear_design,
+)
+from nn_motion_control.control.pid import IntegralGate, PandaPID, PidGains
 from nn_motion_control.control.workspace import (
     FAMILIES,
+    MeasuredStage,
     WorkspaceLimits,
     WorkspaceReference,
 )
@@ -59,6 +70,9 @@ logger = logging.getLogger(__name__)
 # suite produced them.
 SUITE_VERSION = 3
 SEED = 2026
+# Disturbance and sensor-noise realisations draw from their own seed stream,
+# one per case, shared by every contender so each faces the same noise.
+NOISE_SEED = 7026
 ROWS = 64
 ENDURANCE_ROWS = 32
 CASE_SECONDS = 1.0
@@ -420,7 +434,10 @@ def drive_case(
 
 
 def pid_contender(
-    capture_dir: str, plant_cfg: RunConfiguration, n_axes: int
+    capture_dir: str,
+    plant_cfg: RunConfiguration,
+    n_axes: int,
+    integral_gate: IntegralGate = "moving",
 ) -> Contender:
     """
     The PandA PID with the capture's gains on every axis, its position
@@ -434,7 +451,28 @@ def pid_contender(
     scale = torch.tensor(gain[0] / gain[:n_axes], dtype=torch.float32)
 
     return Contender(
-        "panda PID (capture gains)", lambda: PandaPID(gains, scale)
+        f"panda PID ({integral_gate} integral)",
+        lambda: PandaPID(gains, scale, integral_gate),
+    )
+
+
+def linear_contender(
+    path: str, plant_cfg: RunConfiguration, n_axes: int
+) -> Contender:
+    """
+    A linear reference design: its own feedback, the PID capture's
+    feedforward and limits, the position feedforward scaled per axis as the
+    PID's is.
+    """
+
+    design = LinearDesign.load(path)
+    gains = PidGains.from_manifest(Path(design.pid_capture) / "manifest.json")
+    with h5py.File(plant_cfg.datafile_dir, "r") as f:
+        gain = np.asarray(f.attrs["static_gain_nm_per_count"], float)
+    scale = torch.tensor(gain[0] / gain[:n_axes], dtype=torch.float32)
+
+    return Contender(
+        Path(path).stem, lambda: LinearPolicy(design, gains, scale)
     )
 
 
@@ -463,6 +501,8 @@ def run_suite(
     suite_config: str,
     pid_capture: str,
     out_dir: str | None = None,
+    pid_gates: Sequence[IntegralGate] = ("moving",),
+    noise_capture: str | None = None,
 ) -> str:
     """
     Score every controller and the PID baseline on the suite, write
@@ -480,14 +520,52 @@ def run_suite(
         pid_capture, plant, plant_cfg, list(cfg.axes), cfg.servo_rate_hz
     )
     cases.append(drive)
-    contenders = [pid_contender(pid_capture, plant_cfg, len(cfg.axes))]
-    contenders += [checkpoint_contender(p, device) for p in controllers]
+    contenders = [
+        pid_contender(pid_capture, plant_cfg, len(cfg.axes), gate)
+        for gate in pid_gates
+    ]
+    contenders += [
+        linear_contender(p, plant_cfg, len(cfg.axes))
+        if is_linear_design(p)
+        else checkpoint_contender(p, device)
+        for p in controllers
+    ]
     result = SuiteResult(cases=[c.name for c in cases])
+    result.notes.append(
+        "No sensor noise or disturbance is modelled"
+        if noise_capture is None
+        else f"Measured disturbance and sensor noise from {noise_capture}, "
+        "the same realisation for every controller in each case"
+    )
+    spectrum = (
+        None
+        if noise_capture is None
+        else DisturbanceSpectrum.from_capture(
+            noise_capture,
+            MeasuredStage.from_dataset(plant_cfg.datafile_dir, tuple(cfg.axes)),
+            cfg.servo_rate_hz,
+            len(cfg.axes),
+        )
+    )
 
     for who in contenders:
         result.scores[who.name] = {}
 
-        for case in cases:
+        for j, case in enumerate(cases):
+            sensor, actuator = who.sensor, who.actuator
+            if spectrum is not None:
+                gens = [
+                    torch.Generator(device=device).manual_seed(
+                        NOISE_SEED + 2 * j + k
+                    )
+                    for k in range(2)
+                ]
+                actuator = CommandDisturbance(
+                    spectrum, inner=actuator, generator=gens[0]
+                )
+                sensor = NoisySensor(
+                    spectrum.sensor_std, inner=sensor, generator=gens[1]
+                )
             with torch.no_grad():
                 pos, dac = plant.closed_loop_rollout(
                     case.warmup,
@@ -495,8 +573,8 @@ def run_suite(
                     who.make_policy(),
                     case.reference.shape[1],
                     reference_velocity=case.reference_velocity,
-                    sensor=who.sensor,
-                    actuator=who.actuator,
+                    sensor=sensor,
+                    actuator=actuator,
                 )
             rows = score_rows(
                 pos, dac, case.reference, cfg.safe_range, cfg.servo_rate_hz
@@ -571,7 +649,7 @@ def _write(result: SuiteResult, cfg: ControllerConfig, out: str) -> str:
         f"{THRASH_HZ:g} Hz, shown only when the command moves (std >= "
         f"{MIN_ACTIVITY:g} count)",
         "- The PID runs the capture's x gains on every axis (y and z are an "
-        "approximation); no sensor noise or disturbance is modelled",
+        "approximation)",
         *[f"- {note}" for note in result.notes],
     ]
     sections = [{"title": "Cases", "tables": tables}]

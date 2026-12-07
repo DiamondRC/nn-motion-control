@@ -1,13 +1,17 @@
 """
 The PandA brett_pid block as a batched closed-loop policy.
 
-A float translation of info/vhdl-panda-motion-controllers/src/pids/
-brett_pid/brett_pid.vhd, run once per servo tick in nm: position error,
-velocity feedback, an integral that only accumulates while the setpoint
-moves, derivative, and velocity, acceleration and position feedforward.
-Replayed on a hardware capture it reproduces the recorded output to under a
-count while holding, so the same controller can run on the plant model as
-the baseline every learned controller is measured against.
+A float translation of the PandA brett_pid block, run once per servo tick
+in nm: position error, velocity feedback, a gated integral, derivative, and
+velocity, acceleration and position feedforward. The same controller runs on
+the plant model as the baseline every learned controller is measured
+against.
+
+The integral's gate is a setting, as two builds have run on the rig. The one
+recorded in the October 2026 captures integrates only while the setpoint
+moves. The CK3M servo routine it was later corrected to (info/advanced-
+controls-research/ck3m_project_files/deltabot, usrcode.c) integrates always,
+or with SwZvInt set only while the setpoint is still.
 """
 
 from __future__ import annotations
@@ -15,8 +19,14 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, fields
 from pathlib import Path
+from typing import Literal
 
 import torch
+
+# When the integral accumulates: 'moving' (the recorded build), 'always' (the
+# C with SwZvInt = 0) or 'still' (the C with SwZvInt = 1).
+IntegralGate = Literal["moving", "always", "still"]
+INTEGRAL_GATES: tuple[IntegralGate, ...] = ("moving", "always", "still")
 
 # The block's read-back gain names, in the order of the dataclass fields.
 _GAIN_KEYS = {
@@ -80,10 +90,24 @@ class PandaPID:
     'position_ff_scale' [A] scales the position feedforward per axis, so
     gains tuned on one axis can carry over to axes of a different static
     gain. Commands are rounded to whole counts, as the block outputs them.
+
+    The integral accumulates while the last output is under the cap and as
+    'integral_gate' allows (see 'IntegralGate').
     """
 
-    def __init__(self, gains: PidGains, position_ff_scale: torch.Tensor):
+    def __init__(
+        self,
+        gains: PidGains,
+        position_ff_scale: torch.Tensor,
+        integral_gate: IntegralGate = "moving",
+    ):
+        if integral_gate not in INTEGRAL_GATES:
+            raise ValueError(
+                f"Integral_gate must be one of {INTEGRAL_GATES}, "
+                f"got {integral_gate!r}"
+            )
         self.g = gains
+        self.integral_gate = integral_gate
         self._ff_scale = position_ff_scale
         self._state: dict[str, torch.Tensor] | None = None
         self._primed: torch.Tensor | None = None
@@ -139,9 +163,12 @@ class PandaPID:
             )
             self._primed = None
         else:
-            # The block integrates only while the setpoint moves and its
-            # last output was under the cap (a one-sided test, as built).
-            live = (st["sum"] < g.max_output) & (v_des != 0)
+            # Under the cap (a one-sided test, as built).
+            live = st["sum"] < g.max_output
+            if self.integral_gate == "moving":
+                live = live & (v_des != 0)
+            elif self.integral_gate == "still":
+                live = live & (v_des == 0)
             stepped = (integral + g.ki * g.dt * err).clamp(
                 -g.max_integral, g.max_integral
             )

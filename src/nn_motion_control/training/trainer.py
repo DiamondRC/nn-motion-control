@@ -128,6 +128,14 @@ class Trainer:
         used by rollout for its schedules.
         """
 
+    def _curriculum_done(self) -> bool:
+        """
+        Whether training has reached its final conditions, before which
+        early stopping does not count epochs without improvement.
+        """
+
+        return True
+
     def _is_improvement(self, val_loss: float, best_val_loss: float) -> bool:
         """
         Whether val_loss beats the best by a relative fraction of
@@ -451,7 +459,7 @@ class Trainer:
                     epochs_no_improve = 0
                     self._save_checkpoint()
                     self.best_epoch = epoch + 1
-                else:
+                elif self._curriculum_done():
                     epochs_no_improve += 1
 
                 if epochs_no_improve >= self.patience:

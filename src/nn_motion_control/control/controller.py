@@ -26,6 +26,7 @@ from nn_motion_control.control.resource import (
     QuantSpec,
     dense_layers,
 )
+from nn_motion_control.plant.rollout import bound_row_gradient
 
 _QUANT_EPS = 1e-12
 # Fixed activation scales: each training batch records its peak, over the
@@ -147,15 +148,23 @@ class FeatureSpec:
         reference_velocity: torch.Tensor,
         error_clip: float | None = None,
         command: torch.Tensor | None = None,
+        hold: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Build the axis-major feature vector '[B, A * count]' from
         '[B, A]' inputs, the error soft-clipped by 'error_clip' if set.
-        'command' is the previous output, required by that feature.
+        'command' is the previous output, required by the command features,
+        and 'hold' the hold feedforward, required by 'command_residual'.
         """
 
-        if "command" in self.names and command is None:
-            raise ValueError("The command feature needs the previous command")
+        needs_command = {"command", "command_residual"} & set(self.names)
+        if needs_command and command is None:
+            raise ValueError(
+                f"The {sorted(needs_command)} features need the previous "
+                "command"
+            )
+        if "command_residual" in self.names and hold is None:
+            raise ValueError("The command_residual feature needs a hold gain")
 
         available = {
             "position": position,
@@ -167,6 +176,8 @@ class FeatureSpec:
         }
         if command is not None:
             available["command"] = command
+        if command is not None and hold is not None:
+            available["command_residual"] = command - hold
         cols = [available[name] for name in self.names]  # each [B, A]
         stacked = torch.stack(cols, dim=-1)  # [B, A, F]
 
@@ -241,6 +252,8 @@ class ControllerNet(nn.Module):
         quant: Sequence[QuantSpec],
         feat_mean: torch.Tensor | None = None,
         feat_std: torch.Tensor | None = None,
+        integral_out: torch.Tensor | None = None,
+        hold_gain: torch.Tensor | None = None,
     ):
         super().__init__()
         dims = [in_features, *hidden, out_features]
@@ -272,6 +285,23 @@ class ControllerNet(nn.Module):
         self.register_buffer(
             "act_peak", torch.zeros(len(dims) - 1), persistent=False
         )
+        # Optional per-output gain [out_features] on the true integral,
+        # added to the raw output beside the MLP (see 'NNPolicy'), so the
+        # loop has integral action from the start rather than once the net
+        # learns to read a near-zero input.
+        self.integral_out = (
+            None
+            if integral_out is None
+            else nn.Parameter(integral_out.reshape(-1).float().clone())
+        )
+        # Optional hold feedforward [out, out], command per position unit:
+        # the command holding the stage still at a reference, fitted to the
+        # data's quiescent holds and fixed (see 'NNPolicy').
+        self.hold_gain: torch.Tensor | None
+        if hold_gain is None:
+            self.hold_gain = None
+        else:
+            self.register_buffer("hold_gain", hold_gain.float().clone())
         # Optional count of activations clipped by the fixed range, read by
         # the preflight check; off by default so training pays nothing.
         self.track_saturation = False
@@ -282,6 +312,14 @@ class ControllerNet(nn.Module):
         key = prefix + "act_amax"
         if key not in state_dict:
             state_dict[key] = torch.zeros_like(self.get_buffer("act_amax"))
+        # A bundle saved without the integral gain starts it at its init.
+        key = prefix + "integral_out"
+        if self.integral_out is not None and key not in state_dict:
+            state_dict[key] = self.integral_out.detach().clone()
+        # A bundle saved without the hold feedforward keeps the fitted one.
+        key = prefix + "hold_gain"
+        if self.hold_gain is not None and key not in state_dict:
+            state_dict[key] = self.hold_gain.clone()
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     @torch.no_grad()
@@ -457,8 +495,20 @@ class NNPolicy:
         integral_lambdas: Sequence[float] | None = None,
         error_clip: float | None = None,
         command_backprop_steps: int = 0,
+        integral_gain: float | None = None,
+        integral_limit: float | None = None,
     ):
-        taps = len(integral_lambdas) if integral_lambdas else 0
+        if integral_gain is not None and integral_gain <= 0:
+            raise ValueError(f"Integral_gain must be > 0, got {integral_gain}")
+        if integral_limit is not None and integral_limit <= 0:
+            raise ValueError(
+                f"Integral_limit must be > 0, got {integral_limit}"
+            )
+        if (integral_limit is None) != (integral_gain is None):
+            raise ValueError("Integral_gain and integral_limit go together")
+        taps = (len(integral_lambdas) if integral_lambdas else 0) + (
+            integral_gain is not None
+        )
         if command_backprop_steps < 0:
             raise ValueError("Command_backprop_steps must be >= 0")
         # How many steps the gradient may run back through the fed-back
@@ -483,17 +533,71 @@ class NNPolicy:
         self._lo = safe_range[:, 0]
         self._hi = safe_range[:, 1]
 
-        # Leaky-integrator error memory:
-        # per-axis EMA of the tracking error at each decay lambda,
-        # giving the memoryless MLP low-frequency state.
-        self._lambda = (
-            torch.tensor([float(x) for x in integral_lambdas])
-            if integral_lambdas
-            else None
-        )
+        # Error memory, one tap per column: a leaky EMA of the tracking
+        # error at each decay lambda, then optionally a true integral (the
+        # running sum of the error times 'integral_gain', clamped to
+        # +-'integral_limit'). The EMAs settle to the error itself, so they
+        # cannot force a constant error out. The sum can: a loop holding
+        # still with the sum inside its limit has zero error, whatever the
+        # net has learned.
+        lambdas = [float(x) for x in integral_lambdas or []]
+        gains = [1.0 - lam for lam in lambdas]
+        if integral_gain is not None:
+            lambdas.append(1.0)
+            gains.append(float(integral_gain))
+        self._lambda = torch.tensor(lambdas) if lambdas else None
+        self._gain = torch.tensor(gains) if gains else None
+        self._sum = integral_gain is not None
+        self._limit = integral_limit
+        # The raw output's scale near zero, per axis: the integral gain is
+        # in command units, the raw output in units of the half range.
+        self._half = (safe_range[:, 1] - safe_range[:, 0]) / 2
         self._s: torch.Tensor | None = None
+        # Taps the next reset starts chosen rows from (see 'hold_over').
+        self._held: tuple[torch.Tensor, torch.Tensor] | None = None
         # The last command issued, fed back when 'command' is a feature.
         self._u: torch.Tensor | None = None
+
+    @property
+    def n_taps(self) -> int:
+        """Integrator taps per axis (0 without integral action)."""
+
+        return 0 if self._lambda is None else self._lambda.numel()
+
+    @property
+    def has_integral(self) -> bool:
+        """Whether each axis's last tap is the true integral."""
+
+        return self._sum
+
+    @property
+    def integral_limit(self) -> float | None:
+        return self._limit
+
+    @property
+    def taps(self) -> torch.Tensor | None:
+        """The error-memory state [B, A, n_taps] after the last step."""
+
+        return self._s
+
+    def hold_over(self, taps: torch.Tensor, rows: torch.Tensor) -> None:
+        """
+        Start the next rollout's 'rows' from 'taps' [len(rows), A, n_taps]
+        instead of at rest, once: a rollout continued from where another
+        ended keeps its integral.
+        """
+
+        self._held = (taps.detach(), rows)
+
+    def bound_state(self, limit: float | None) -> None:
+        """
+        Bound each row's gradient through the taps, as the rollout bounds
+        the plant state: the integral never decays, so without it the
+        gradient runs back through every step of the horizon.
+        """
+
+        if self._s is not None:
+            self._s = bound_row_gradient(self._s, limit)
 
     def reset(self, batch: int, device: torch.device | str) -> None:
         """Clear the integrator state at the start of a rollout."""
@@ -502,6 +606,10 @@ class NNPolicy:
             self._s = torch.zeros(
                 batch, self.n_axes, self._lambda.numel(), device=device
             )
+            if self._held is not None:
+                taps, rows = self._held
+                self._s[rows.to(self._s.device)] = taps.to(self._s)
+        self._held = None
         self._u = torch.zeros(batch, self.n_axes, device=device)
         self._step = 0
 
@@ -513,20 +621,83 @@ class NNPolicy:
 
         self._u = command
 
-    def _augment(self, x: torch.Tensor, error: torch.Tensor) -> torch.Tensor:
-        """Advance the integrator and append its taps to the features."""
+    def step(
+        self,
+        position: torch.Tensor,
+        velocity: torch.Tensor,
+        reference: torch.Tensor,
+        reference_velocity: torch.Tensor,
+        taps: torch.Tensor | None,
+        command: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """
+        One step as a pure function of the controller state: the integrator
+        taps [B, A, n_tau] (None without integral taps) and the previous
+        command [B, A]. Returns the command and the advanced taps.
+        """
 
-        lam = cast(torch.Tensor, self._lambda).to(error.device, error.dtype)
+        hold = self.hold_command(reference)
+        x = self.features.assemble(
+            position,
+            velocity,
+            reference,
+            reference_velocity,
+            self.error_clip,
+            command.to(position.dtype),
+            hold,
+        )
+        if self._lambda is not None and taps is not None:
+            lam = self._lambda.to(position.device, position.dtype)
+            gain = cast(torch.Tensor, self._gain).to(
+                position.device, position.dtype
+            )
+            # The taps integrate the clipped error, so a long move cannot
+            # wind them up.
+            error = soft_clip(reference - position, self.error_clip)
+            taps = lam * taps.to(position.dtype) + gain * error[..., None]
+            if self._sum and self._limit is not None:
+                # Anti-windup on the sum only, the EMAs being bounded.
+                taps = torch.cat(
+                    [
+                        taps[..., :-1],
+                        taps[..., -1:].clamp(-self._limit, self._limit),
+                    ],
+                    dim=-1,
+                )
+            base = x.reshape(x.shape[0], self.n_axes, -1)  # [B, A, F]
+            x = torch.cat([base, taps], dim=-1).reshape(x.shape[0], -1)
+        raw = self.net(x)
+        gain = getattr(self.net, "integral_out", None)
+        if gain is not None and self._sum and taps is not None:
+            half = self._half.to(raw.device, raw.dtype)
+            raw = raw + gain * taps[..., -1].to(raw.dtype) / half
 
-        if self._s is None:
-            self.reset(error.shape[0], error.device)
+        out = bounded_command(torch.tanh(raw), self._lo, self._hi)
+        if hold is not None:
+            # The net's term keeps its own scale whatever the hold, so the
+            # loop gain is the same at every hold, and only the sum is
+            # clamped. The clamp passes its gradient straight through, so a
+            # command on a rail still trains and still shows in the loop's
+            # Jacobian.
+            lo, hi = self._lo.to(out), self._hi.to(out)
+            total = out + hold
+            out = total + (total.clamp(lo, hi) - total).detach()
 
-        s = cast(torch.Tensor, self._s).to(error.dtype)  # [B, A, n_tau]
-        s = lam * s + (1.0 - lam) * error[..., None]  # unit-DC-gain EMA
-        self._s = s
-        base = x.reshape(x.shape[0], self.n_axes, -1)  # [B, A, F]
+        return out, taps
 
-        return torch.cat([base, s], dim=-1).reshape(x.shape[0], -1)
+    def hold_command(self, reference: torch.Tensor) -> torch.Tensor | None:
+        """
+        The hold feedforward [B, A] at a reference, inside the safe range,
+        or None without a hold gain.
+        """
+
+        gain = getattr(self.net, "hold_gain", None)
+        if gain is None:
+            return None
+        lo = self._lo.to(reference.device, reference.dtype)
+        hi = self._hi.to(reference.device, reference.dtype)
+
+        return (reference @ gain.to(reference.dtype).T).clamp(lo, hi)
 
     def __call__(
         self,
@@ -542,23 +713,16 @@ class NNPolicy:
                 f"Previous command {tuple(self._u.shape)} does not match the "
                 f"batch {tuple(position.shape)}, reset the policy first"
             )
-        x = self.features.assemble(
+        if self._lambda is not None and self._s is None:
+            self.reset(position.shape[0], position.device)
+        command, self._s = self.step(
             position,
             velocity,
             reference,
             reference_velocity,
-            self.error_clip,
-            self._u.to(position.dtype),
+            self._s,
+            self._u,
         )
-        if self._lambda is not None:
-            # The taps integrate the clipped error, so a long move cannot
-            # wind them up.
-            x = self._augment(
-                x, soft_clip(reference - position, self.error_clip)
-            )
-
-        raw = self.net(x)
-        command = bounded_command(torch.tanh(raw), self._lo, self._hi)
         self._step += 1
         n = self.command_backprop_steps
         cut = n == 0 or self._step % n == 0

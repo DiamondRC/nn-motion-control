@@ -5,6 +5,7 @@ horizon.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -176,6 +177,20 @@ def rollout_splits_from_config(
     )
 
 
+class LinearPath(torch.nn.Module):
+    """
+    A windowed model's linear path on its own: the plant a linear stage
+    would be, with none of the network's nonlinear correction.
+    """
+
+    def __init__(self, linear: torch.nn.Linear):
+        super().__init__()
+        self.linear = linear
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.linear(x.flatten(start_dim=1))
+
+
 class Plant:
     """
     A one-step model plus the bookkeeping to roll it forward over a horizon.
@@ -314,6 +329,10 @@ class Plant:
             "error": (torch.zeros_like(pos_m), err_s),
             "velocity_error": (torch.zeros_like(vel_m), vel_s),
             "command": (self._im[self._dac], self._istd[self._dac]),
+            "command_residual": (
+                torch.zeros_like(self._im[self._dac]),
+                self._istd[self._dac],
+            ),
         }
         unknown = [f for f in features if f not in table]
 
@@ -365,6 +384,57 @@ class Plant:
             rollout_kind=rollout_kind,
             predicts_delta=config.target_form == "delta",
         )
+
+    def linear_only(self) -> Plant:
+        """
+        This plant with only its model's linear path, sharing its
+        normalisation and layout.
+        """
+
+        linear = getattr(self.model, "linear_skip", None)
+        if not isinstance(linear, torch.nn.Linear):
+            raise ValueError("Linear_only needs a plant with a linear_skip")
+        clone = copy.copy(self)
+        clone.model = LinearPath(linear)
+
+        return clone
+
+    def observe(
+        self, window: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        The physical position and velocity [B, A] the window [B, F, W] ends
+        on, as a policy sees them.
+        """
+
+        pos, vel = self._pos, self._vel
+        p = window[:, pos, -1] * self._istd[pos] + self._im[pos]
+        if not vel.numel():
+            return p, torch.zeros_like(p)
+
+        return p, window[:, vel, -1] * self._istd[vel] + self._im[vel]
+
+    def one_step(
+        self, window: torch.Tensor, command: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Advance a windowed plant one step, as 'closed_loop_rollout' does:
+        the next position follows from the window as it stands and the
+        command [B, A] decided now rides in the new row. Returns the next
+        window [B, F, W].
+        """
+
+        cur_p, _ = self.observe(window)
+        out = self.model(window).float() * self._tstd + self._tm
+        next_p = cur_p + out if self.predicts_delta else out
+        pos, vel, dac = self._pos, self._vel, self._dac
+        col = window.new_zeros(window.shape[0], self.layout.n_features)
+        col[:, pos] = (next_p - self._im[pos]) / self._istd[pos]
+        if vel.numel():
+            col[:, vel] = (next_p - cur_p - self._im[vel]) / self._istd[vel]
+        col[:, dac] = (command - self._im[dac]) / self._istd[dac]
+
+        return torch.cat([window[:, :, 1:], col.unsqueeze(-1)], dim=2)
 
     def make_stepper(self) -> RolloutStepper:
         """
@@ -578,6 +648,9 @@ class Plant:
             dac_phys = policy(
                 obs_p, obs_v, reference[:, k, :], ref_v[:, k, :]
             )  # [B, A]
+            bound_state = getattr(policy, "bound_state", None)
+            if callable(bound_state):
+                bound_state(row_grad_bound)
             if actuator is not None:
                 dac_phys = actuator.apply(dac_phys)
             # A row pairs each position with the command issued a step

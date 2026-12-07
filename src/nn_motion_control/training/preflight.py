@@ -31,6 +31,7 @@ from nn_motion_control.control.workspace import (
 from nn_motion_control.data.device_loader import RolloutWindowLoader
 from nn_motion_control.plant.rollout import _BoundRowGradient
 from nn_motion_control.training.control import ControlTrainer, control_loss
+from nn_motion_control.training.rollout import curriculum_horizon
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,10 @@ CHECK_BAND_HZ = 2.0 * REFERENCE_MAX_HZ
 # A degenerate controller must score at least this many times the baseline
 # controller's loss; closer means the loss barely tells them apart.
 DEGENERATE_MARGIN = 2.0
+# The PID is the working baseline only on rows it tracks: mean error under
+# this share of the reference's excursion. Fast references it cannot follow
+# would otherwise make doing nothing look as good as control.
+PID_TRACKS_FRACTION = 0.5
 # An amplitude decade carrying this share of the tracking loss while
 # holding under DOMINANT_ROWS of the rows swamps the rest.
 DOMINANT_LOSS = 0.8
@@ -206,6 +211,15 @@ def check_seeds(trainer: ControlTrainer, config: ControllerConfig) -> Check:
     return Check("seeds", status, lines)
 
 
+def _row_losses(trainer: ControlTrainer, pos, ref, dac, ref_v) -> np.ndarray:
+    return np.array(
+        [
+            _loss(trainer, *(t[i : i + 1] for t in (pos, ref, dac, ref_v)))
+            for i in range(pos.shape[0])
+        ]
+    )
+
+
 def _loss(trainer: ControlTrainer, pos, ref, dac, ref_v) -> float:
     return float(
         control_loss(
@@ -247,13 +261,17 @@ def check_degenerate(
         "positive rail": _Constant(hi),
     }
     if pid is not None:
-        # Its position feedforward was tuned on the first axis.
+        # Its position feedforward was tuned on the first axis. The C's
+        # always-live integral is the rig's current law, the working
+        # baseline a sound loss must rank above the degenerate ones.
         scale = torch.tensor(
             measured.gain[0] / measured.gain, dtype=torch.float32
         )
-        contenders["PandA PID"] = PandaPID(pid, scale)
-    scores = {}
+        contenders["PandA PID"] = PandaPID(pid, scale, "always")
+    rows = {}
     trainer.model.eval()
+    excursion = (ref - ref[:, :1]).abs().amax(dim=(1, 2))
+    tracked = torch.ones_like(excursion, dtype=torch.bool)
 
     for name, policy in contenders.items():
         with torch.no_grad():
@@ -266,15 +284,26 @@ def check_degenerate(
                 sensor=trainer.sensor,
                 actuator=trainer.actuator,
             )
-        scores[name] = _loss(trainer, pos, ref, dac, ref_v)
-    baseline = min(scores.get("PandA PID", math.inf), scores["this controller"])
+        rows[name] = _row_losses(trainer, pos, ref, dac, ref_v)
+        if name == "PandA PID":
+            error = (pos - ref).abs().amax(dim=-1).mean(dim=-1)
+            tracked = error < PID_TRACKS_FRACTION * excursion
+    keep = tracked.cpu().numpy()
+    if not keep.any():
+        keep[:] = True
+    scores = {k: float(v[keep].mean()) for k, v in rows.items()}
     degenerate = {
         k: v
         for k, v in scores.items()
         if k not in ("this controller", "PandA PID")
     }
     worst_case = min(degenerate.values())
-    lines = [f"{k}: {v:.4g}" for k, v in scores.items()]
+    baseline = min(scores.get("PandA PID", math.inf), scores["this controller"])
+    lines = [
+        f"scored on the {int(keep.sum())} of {len(keep)} rows the PID tracks "
+        f"(mean error under {PID_TRACKS_FRACTION:g} of the excursion)"
+    ]
+    lines += [f"{k}: {v:.4g}" for k, v in scores.items()]
     lines.append(
         f"best degenerate / best working = {worst_case / baseline:.2f} "
         f"(needs >= {DEGENERATE_MARGIN:g})"
@@ -337,9 +366,22 @@ def check_gradient_tail(
 ) -> Check:
     warmup, origin, hold = (t[:GRADIENT_ROWS] for t in _sample(trainer))
     gen = trainer.reference_gen
-    horizon = trainer.max_horizon
+    # A gated curriculum only reaches the full horizon and references once
+    # the loop is stable, so its first stage is what training will meet.
+    gated = trainer.stability_gated_curriculum
+    stage = trainer.curriculum_stage
+    horizon = (
+        curriculum_horizon(
+            stage,
+            trainer.curriculum_start,
+            trainer.max_horizon,
+            trainer.curriculum_ramp,
+        )
+        if gated
+        else trainer.max_horizon
+    )
     if isinstance(gen, WorkspaceReference):
-        gen.set_epoch(None)
+        gen.set_epoch(stage if gated else None)
         rng = torch.Generator(device=trainer.device).manual_seed(
             config.seed + 2
         )
@@ -394,7 +436,12 @@ def check_gradient_tail(
         f"{median:.3g}, max {peak.max():.3g} ({ratio:.3g}x), "
         f"{100 * heavy:.1f} % of rows past {TAIL_RATIO:g}x the median",
     ]
-    status = WARN if ratio > TAIL_RATIO else PASS
+    if not np.isfinite(peak).all():
+        # Training would skip every step this rollout makes.
+        lines.append("Non-finite gradients: the rollout diverges")
+        status = FAIL
+    else:
+        status = WARN if ratio > TAIL_RATIO else PASS
 
     return Check("gradient tail", status, lines)
 

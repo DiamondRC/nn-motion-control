@@ -302,6 +302,12 @@ class WorkspaceReference:
         self._ceiling = self.amplitude[1]
         self.last_families: torch.Tensor | None = None
 
+    @property
+    def curriculum_epochs(self) -> int | None:
+        """The stage the amplitude curriculum reaches the full range."""
+
+        return None if self._curriculum is None else self._curriculum[1]
+
     def set_epoch(self, epoch: int | None) -> None:
         if self._curriculum is None or epoch is None:
             self._ceiling = self.amplitude[1]

@@ -310,3 +310,94 @@ def test_checkpoint_round_trip_and_cost(tmp_path):
         assert torch.allclose(v, loaded.net.state_dict()[k])
     z = torch.zeros(2, 3)
     assert loaded.policy(z, z, z, z).shape == (2, 3)
+
+
+def _mlp_overrides(**extra):
+    return {
+        "architecture": "mlp",
+        "recurrent": None,
+        "error_scale": 100.0,
+        "error_clip": 5000.0,
+        **extra,
+    }
+
+
+def test_config_sizes_and_round_trips_the_integral_tap(tmp_path):
+    config = ControllerConfig(
+        _write_config(
+            tmp_path,
+            _mlp_overrides(
+                integral_taus=[0.01], integral_time_s=0.002, integral_limit=3e3
+            ),
+        )
+    )
+    assert config.integral_gain == pytest.approx(1 / (0.002 * 10000))
+    assert config.integral_limit == 3e3
+    assert config.n_taps == 2
+    assert config.in_features == 3 * (3 + 2)
+    net = build_controller_net(config)
+    report = score_controller(net.resource_layers(), config.servo_rate_hz)
+    ckpt = str(tmp_path / "ctrl.pth")
+    save_controller_checkpoint(ckpt, net, config, report.as_dict())
+    loaded = Controller.from_checkpoint(ckpt)
+    assert loaded.policy.n_taps == 2
+    assert loaded.policy.integral_limit == 3e3
+    assert loaded.policy._gain is not None
+    assert float(loaded.policy._gain[-1]) == pytest.approx(config.integral_gain)
+    z = torch.zeros(2, 3)
+    assert loaded.policy(z, z, z, z).shape == (2, 3)
+
+
+def test_config_rejects_bad_integral_settings(tmp_path):
+    with pytest.raises(ValueError, match="Integral_time_s must"):
+        ControllerConfig(
+            _write_config(
+                tmp_path,
+                _mlp_overrides(integral_time_s=0.0, integral_limit=10.0),
+            )
+        )
+    # Each needs the other: no silent default limit, no unbounded sum.
+    for only in ({"integral_limit": 10.0}, {"integral_time_s": 0.01}):
+        with pytest.raises(ValueError, match="go together"):
+            ControllerConfig(_write_config(tmp_path, _mlp_overrides(**only)))
+    with pytest.raises(ValueError, match="Integral_limit must"):
+        ControllerConfig(
+            _write_config(
+                tmp_path,
+                _mlp_overrides(integral_time_s=0.01, integral_limit=-1.0),
+            )
+        )
+    with pytest.raises(ValueError, match="integral_time_s"):
+        ControllerConfig(
+            _write_config(
+                tmp_path, {"integral_time_s": 0.01, "integral_limit": 10.0}
+            )
+        )
+
+
+def test_config_starts_the_integral_output_at_the_pid_gain(tmp_path):
+    config = ControllerConfig(
+        _write_config(
+            tmp_path,
+            _mlp_overrides(
+                integral_time_s=0.01,
+                integral_limit=5e3,
+                integral_output_gain=2e-4,
+            ),
+        )
+    )
+    # 2e-4 counts per nm per tick on a sum gaining 0.01 e per tick.
+    assert config.integral_output_init == pytest.approx(0.02)
+    net = build_controller_net(config)
+    assert torch.allclose(net.integral_out, torch.full((3,), 0.02))
+    report = score_controller(net.resource_layers(), config.servo_rate_hz)
+    ckpt = str(tmp_path / "ctrl.pth")
+    with torch.no_grad():
+        net.integral_out.fill_(0.05)
+    save_controller_checkpoint(ckpt, net, config, report.as_dict())
+    loaded = Controller.from_checkpoint(ckpt)
+    assert torch.allclose(loaded.net.integral_out, torch.full((3,), 0.05))
+    with pytest.raises(ValueError, match="Integral_output_gain"):
+        ControllerConfig(
+            _write_config(tmp_path, _mlp_overrides(integral_output_gain=2e-4))
+        )

@@ -170,6 +170,38 @@ class ControllerConfig:
         self.integral_lambdas = [
             math.exp(-1.0 / (float(t) * self.servo_rate_hz)) for t in taus
         ]
+        # Optional true integral beside them: the running sum of the error
+        # over 'integral_time_s' (s), so a constant error 'e' adds 'e' to it
+        # every 'integral_time_s', clamped to +-'integral_limit' (position
+        # unit) against windup. Unlike the EMAs it cannot settle while an
+        # error remains. The limit is required and should be a few times the
+        # offset it must cancel: a large move saturates the error, so the
+        # sum winds up to the limit and then unwinds slowly.
+        itime = ctrl.get("integral_time_s")
+        limit = ctrl.get("integral_limit")
+        if itime is not None and float(itime) <= 0:
+            raise ValueError("Integral_time_s must be > 0")
+        if (itime is None) != (limit is None):
+            raise ValueError("Integral_time_s and integral_limit go together")
+        if limit is not None and float(limit) <= 0:
+            raise ValueError("Integral_limit must be > 0")
+        self.integral_gain: float | None = (
+            None if itime is None else 1.0 / (float(itime) * self.servo_rate_hz)
+        )
+        self.integral_limit: float | None = (
+            None if limit is None else float(limit)
+        )
+        # Optional output path for the integral: command units per position
+        # unit per servo tick (the PID's 'ki'), the starting gain of a
+        # learnable per-axis 'command += gain * integral' beside the MLP.
+        ki = ctrl.get("integral_output_gain")
+        if ki is not None and self.integral_gain is None:
+            raise ValueError("Integral_output_gain needs an integral_time_s")
+        # The sum gains 'integral_gain * e' a tick, so this per-tick 'ki'
+        # is the gain on the sum over 'integral_gain'.
+        self.integral_output_init: float | None = (
+            None if ki is None else float(ki) / cast(float, self.integral_gain)
+        )
 
         # 'mlp' is the memoryless net (with optional fixed taps above);
         # 'recurrent' carries a learned per-axis error-state bank instead.
@@ -178,10 +210,10 @@ class ControllerConfig:
             raise ValueError(f"Architecture must be one of {ARCHITECTURES}")
         self.recurrent: RecurrentSpec | None = None
         if self.architecture == "recurrent":
-            if self.integral_lambdas:
+            if self.integral_lambdas or self.integral_gain is not None:
                 raise ValueError(
                     "A recurrent controller carries its own error states, "
-                    "drop integral_taus"
+                    "drop integral_taus and integral_time_s"
                 )
             self.recurrent = RecurrentSpec.from_dict(ctrl.get("recurrent", {}))
         # Tracking-error normalisation scale (position unit). None keeps
@@ -198,11 +230,21 @@ class ControllerConfig:
             raise ValueError("Error_clip is only supported on the MLP")
         if "command" in self.features and self.recurrent is not None:
             raise ValueError("The command feature is only supported on the MLP")
+        # A fixed feedforward adds the command holding the stage still at
+        # the reference, fitted to the data's quiescent holds when training
+        # starts, so the net supplies only the feedback around it.
+        self.hold_feedforward = bool(ctrl.get("hold_feedforward", False))
+        if self.hold_feedforward and self.recurrent is not None:
+            raise ValueError("Hold_feedforward is only supported on the MLP")
+        if "command_residual" in self.features and not self.hold_feedforward:
+            raise ValueError(
+                "The command_residual feature needs hold_feedforward"
+            )
         # Steps the gradient may run back through the fed-back command, 0
         # cutting it at every step (a training setting, not deployed).
         self.command_backprop_steps = int(ctrl.get("command_backprop_steps", 0))
 
-        per_axis = len(self.features) + len(self.integral_lambdas)
+        per_axis = len(self.features) + self.n_taps
         self.in_features = len(self.axes) * (per_axis + self.n_state)
         self.out_features = len(self.axes)
         self._dac_name = _command_channel(self.system)
@@ -226,6 +268,12 @@ class ControllerConfig:
         self.min_delta = ctrl.get("min_delta", 0.0)
         self.learning_rate = ctrl["learning_rate"]
         self.optimiser = ctrl.get("optimiser", "Adam")
+
+    @property
+    def n_taps(self) -> int:
+        """Error-memory taps per axis: the EMAs, then the integral."""
+
+        return len(self.integral_lambdas) + (self.integral_gain is not None)
 
     @property
     def n_state(self) -> int:
@@ -258,6 +306,9 @@ def _make_net(
     error_scale: float | None,
     feat_mean: torch.Tensor | None = None,
     feat_std: torch.Tensor | None = None,
+    integral_gain: float | None = None,
+    integral_output_init: float | None = None,
+    hold_gain: torch.Tensor | None = None,
 ) -> ControllerNetwork:
     # Shared by a fresh build and a checkpoint rebuild so both agree.
     if recurrent is not None:
@@ -272,7 +323,8 @@ def _make_net(
             feat_mean=feat_mean,
             feat_std=feat_std,
         )
-    in_features = n_axes * (len(features) + len(integral_lambdas))
+    taps = len(integral_lambdas) + (integral_gain is not None)
+    in_features = n_axes * (len(features) + taps)
 
     return ControllerNet(
         in_features,
@@ -281,6 +333,12 @@ def _make_net(
         quant,
         feat_mean=feat_mean,
         feat_std=feat_std,
+        integral_out=(
+            None
+            if integral_output_init is None
+            else torch.full((n_axes,), integral_output_init)
+        ),
+        hold_gain=hold_gain,
     )
 
 
@@ -292,6 +350,8 @@ def _make_policy(
     integral_lambdas: list[float],
     error_clip: float | None = None,
     command_backprop_steps: int = 0,
+    integral_gain: float | None = None,
+    integral_limit: float | None = None,
 ) -> ControllerPolicy:
     if isinstance(net, RecurrentControllerNet):
         return RecurrentPolicy(net, FeatureSpec(features), safe_range, n_axes)
@@ -304,6 +364,8 @@ def _make_policy(
         integral_lambdas=integral_lambdas,
         error_clip=error_clip,
         command_backprop_steps=command_backprop_steps,
+        integral_gain=integral_gain,
+        integral_limit=integral_limit,
     )
 
 
@@ -311,13 +373,22 @@ def build_controller_net(
     config: ControllerConfig,
     feat_mean: torch.Tensor | None = None,
     feat_std: torch.Tensor | None = None,
+    hold_gain: torch.Tensor | None = None,
 ) -> ControllerNetwork:
     """
     Instantiate a fresh controller network from a parsed config.
 
     'feat_mean'/'feat_std' (from 'Plant.feature_stats') normalise the
     raw physical inputs, omitting them leaves normalisation as identity.
+    'hold_gain' [A, A] is the fitted hold feedforward a config with
+    'hold_feedforward' needs.
     """
+
+    if config.hold_feedforward != (hold_gain is not None):
+        raise ValueError(
+            "A hold gain is needed exactly when the config asks for "
+            "hold_feedforward"
+        )
 
     return _make_net(
         len(config.axes),
@@ -330,6 +401,9 @@ def build_controller_net(
         config.error_scale,
         feat_mean=feat_mean,
         feat_std=feat_std,
+        integral_gain=config.integral_gain,
+        integral_output_init=config.integral_output_init,
+        hold_gain=hold_gain,
     )
 
 
@@ -349,6 +423,8 @@ def build_policy(
         config.integral_lambdas,
         config.error_clip,
         config.command_backprop_steps,
+        config.integral_gain,
+        config.integral_limit,
     )
 
 
@@ -429,6 +505,10 @@ def save_controller_checkpoint(
         ],
         "input_act_bits": net.input_act_bits,
         "integral_lambdas": list(config.integral_lambdas),
+        "integral_gain": config.integral_gain,
+        "integral_limit": config.integral_limit,
+        "integral_output_init": config.integral_output_init,
+        "hold_feedforward": config.hold_feedforward,
         "sensor": dict(config.sensor),
         "actuator": dict(config.actuator),
         "safe_range": config.safe_range.cpu(),
@@ -475,6 +555,14 @@ def save_controller_checkpoint(
             "previous bounded output before DAC rounding; initialise to the "
             "command holding the stage at handover"
         )
+    hold_gain = getattr(net, "hold_gain", None)
+    if hold_gain is not None:
+        sidecar["hold_feedforward"] = {
+            "gain": hold_gain.cpu().tolist(),
+            "law": "hold = gain @ reference clamped to safe_range, command = "
+            "mapped net output + hold clamped to safe_range, command_residual "
+            "input = previous command - hold at the current reference",
+        }
     if isinstance(net, RecurrentControllerNet):
         sidecar["recurrent"] = bundle["recurrent"]
         sidecar["poles"] = net.modes.describe()
@@ -508,6 +596,7 @@ class Controller:
         axes = bundle["axes"]
         features = tuple(bundle["features"])
         lambdas = bundle.get("integral_lambdas", [])
+        gain = bundle.get("integral_gain")
         spec = bundle.get("recurrent")
         net = _make_net(
             len(axes),
@@ -518,7 +607,23 @@ class Controller:
             lambdas,
             None if spec is None else RecurrentSpec.from_dict(spec),
             bundle.get("error_scale"),
+            integral_gain=gain,
+            integral_output_init=bundle.get("integral_output_init"),
+            # A placeholder the saved state overwrites.
+            hold_gain=(
+                torch.zeros(len(axes), len(axes))
+                if bundle.get("hold_feedforward", False)
+                else None
+            ),
         ).to(device)
+        if (
+            bundle.get("hold_feedforward", False)
+            and "hold_gain" not in bundle["model_state_dict"]
+        ):
+            raise ValueError(
+                f"Controller checkpoint {path} asks for a hold feedforward "
+                "but has no hold gain"
+            )
         net.load_state_dict(bundle["model_state_dict"])
         net.eval()
         safe_range = bundle["safe_range"].to(device)
@@ -529,6 +634,8 @@ class Controller:
             len(axes),
             lambdas,
             bundle.get("error_clip"),
+            integral_gain=gain,
+            integral_limit=bundle.get("integral_limit"),
         )
 
         return cls(net, policy)

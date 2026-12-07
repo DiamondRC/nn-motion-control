@@ -3,7 +3,7 @@ Command-line interface for 'python -m nn_motion_control'.
 """
 
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, cast
 
 import typer
 from typer.core import TyperGroup
@@ -390,6 +390,62 @@ def preflight(
     ControlRun(config, run_training=False)
 
 
+@cli.command("export-fpga")
+def export_fpga(
+    checkpoint: Annotated[
+        str, typer.Argument(help="Controller checkpoint to deploy.")
+    ],
+    out: str = typer.Option(..., help="Output directory."),
+    vectors: bool = typer.Option(
+        False, help="Also record closed-loop test vectors on the plant."
+    ),
+    suite_config: str = typer.Option(
+        "examples/deltabot/configs/controller_panda_10k_tcn_workspace_v13r.json",
+        help="Controller config whose plant and seeds the vectors use.",
+    ),
+    noise_capture: str = typer.Option(
+        "data/runs/noise/20261008-112637/noise.h5",
+        help="Loop-open capture whose measured noise the vectors run under.",
+    ),
+    hdl_dir: str = typer.Option(
+        "",
+        help="Also write the VHDL design's generated sources here "
+        "(nn_consts.vhd and lane-banked .mem files).",
+    ),
+    lanes: int = typer.Option(16, help="Engine lanes the HDL is built for."),
+) -> None:
+    """
+    Write a controller's fixed-point manifest, BRAM initialisation files
+    and, optionally, test vectors and the VHDL design's generated sources.
+    """
+
+    import torch
+
+    from .deploy.export import export_controller
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    manifest = export_controller(
+        checkpoint,
+        out,
+        (suite_config, noise_capture) if vectors else None,
+        device,
+    )
+    typer.echo(
+        f"Wrote {out}: {len(manifest['layers'])} layers, "
+        f"{len(manifest.get('vectors', []))} vector files"
+    )
+    if hdl_dir:
+        from .deploy.fixed_point import FixedPointController
+        from .deploy.hdl import write_hdl
+
+        ctrl = FixedPointController.from_checkpoint(checkpoint)
+        summary = write_hdl(ctrl, hdl_dir, lanes, checkpoint)
+        typer.echo(
+            f"Wrote {hdl_dir}: {summary['lanes']} lanes, "
+            f"{summary['words']} of {summary['depth']} words per bank"
+        )
+
+
 @cli.command("plant-small-signal")
 def plant_small_signal(
     config: Annotated[str, typer.Argument(help="Plant config to test.")],
@@ -408,14 +464,36 @@ def plant_small_signal(
     run_small_signal(config, out or None)
 
 
+@cli.command("plant-static")
+def plant_static(
+    config: Annotated[str, typer.Argument(help="Plant config to test.")],
+    checkpoint: str = typer.Option(
+        "", help="Plant checkpoint (defaults to the config's save path)."
+    ),
+    out: str = typer.Option("", help="Output dir (default: the plant's eval)."),
+) -> None:
+    """
+    Gate a plant on its static response: the held position after each
+    held-out point-to-point move against the recorded one.
+    """
+
+    import logging
+
+    from .eval.static_holds import run_static_holds
+
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    run_static_holds(config, checkpoint or None, out or None)
+
+
 @cli.command("evaluate-controllers")
 def evaluate_controllers(
     controllers: Annotated[
-        list[str],
+        list[str] | None,
         typer.Argument(
-            help="Controller configs (.json) or checkpoints (.pth)."
+            help="Controller configs (.json) or checkpoints (.pth), none for "
+            "the PID alone."
         ),
-    ],
+    ] = None,
     suite_config: str = typer.Option(
         "examples/deltabot/configs/controller_panda_10k_tcn_workspace.json",
         help="Controller config whose system, plant and seeds set the suite.",
@@ -428,6 +506,18 @@ def evaluate_controllers(
     out: str = typer.Option(
         "", help="Output dir (default: data_analysis/controller_suite)."
     ),
+    pid_gates: str = typer.Option(
+        "always,moving",
+        help="Comma-separated PID integral gates to score: always or still "
+        "(the C, SwZvInt 0 or 1, the rig's current law) or moving (the "
+        "build recorded in the October 2026 captures).",
+    ),
+    noise_capture: str = typer.Option(
+        "",
+        help="Loop-open, zero-command capture whose measured disturbance and "
+        "sensor noise every controller then faces (e.g. data/runs/noise/"
+        "20261008-112637/noise.h5); empty for a noise-free suite.",
+    ),
 ) -> None:
     """
     Score controllers and the PandA PID baseline on the fixed suite: holds
@@ -437,10 +527,24 @@ def evaluate_controllers(
 
     import logging
 
+    from .control.pid import INTEGRAL_GATES, IntegralGate
     from .eval.controller_suite import run_suite
 
+    gates = [g.strip() for g in pid_gates.split(",") if g.strip()]
+    unknown = [g for g in gates if g not in INTEGRAL_GATES]
+    if unknown:
+        raise typer.BadParameter(
+            f"Unknown PID gates {unknown}, choose from {INTEGRAL_GATES}"
+        )
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    run_suite(controllers, suite_config, pid_capture, out or None)
+    run_suite(
+        controllers or [],
+        suite_config,
+        pid_capture,
+        out or None,
+        pid_gates=cast(list[IntegralGate], gates),
+        noise_capture=noise_capture or None,
+    )
 
 
 @cli.command("endurance-controllers")

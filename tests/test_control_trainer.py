@@ -586,6 +586,7 @@ def test_warm_start_loads_a_matching_controller_and_refuses_others(tmp_path):
         error_scale=None,
         error_clip=None,
         integral_lambdas=[],
+        integral_gain=None,
         quant=[QuantSpec(16, 16), QuantSpec(16, 16)],
         safe_range=torch.tensor([[-1.0, 1.0]]),
         plant_checkpoint="plant.pth",
@@ -693,6 +694,7 @@ def test_warm_start_adds_an_input_at_zero_weight(tmp_path):
         error_scale=None,
         error_clip=None,
         integral_lambdas=[0.9],
+        integral_gain=None,
         quant=quant,
         safe_range=torch.tensor([[-1.0, 1.0]]),
         plant_checkpoint="plant.pth",
@@ -877,3 +879,686 @@ def test_a_command_acts_a_step_after_the_position_it_was_decided_from():
         pos, dacs = plant.closed_loop_rollout(warmup, ref, Constant(), 3)
     assert pos[0, :, 0].tolist() == [0.0, 5.0, 10.0]
     assert dacs[0, :, 0].tolist() == [5.0, 5.0, 5.0]
+
+
+def test_stability_term_is_training_only_and_reaches_the_controller(
+    tmp_path, monkeypatch
+):
+    import nn_motion_control.training.control as ctl
+
+    b, h = 4, 6
+    batch = (torch.zeros(b, 3, 4), torch.zeros(b, h, 1), torch.zeros(b, h, 1))
+    plain = _make_trainer(tmp_path)
+    stable = _make_trainer(tmp_path, stability_weight=3.0)
+    stable.model.load_state_dict(plain.model.state_dict())
+    # A radius past the threshold by one margin costs the weight.
+    margin = 1.0 - stable.stability_radius
+
+    def unstable(plant, policy, warmup, modes):
+        weight = policy.net.linears[0].weight
+        # One mode one margin past the threshold, the rest well inside it.
+        mags = torch.zeros(warmup.shape[0], modes)
+        mags[:, 0] = 1.0
+
+        return mags + 0.0 * weight.sum()
+
+    monkeypatch.setattr(
+        ctl,
+        "closed_loop_analysis",
+        lambda *a: (unstable(*a), torch.zeros(a[2].shape[0], 1)),
+    )
+
+    for t in (plain, stable):
+        t._on_epoch_start(0)
+        t.model.train()
+    base = plain._forward_loss(batch)
+    loss = stable._forward_loss(batch)
+    excess = (1.0 - stable.stability_radius) / margin
+    assert torch.isclose(loss, base + 3.0 * excess**2, rtol=1e-4)
+    loss.backward()
+    assert stable.model.linears[0].weight.grad is not None
+    stable.model.eval()
+    plain.model.eval()
+    stable.model.load_state_dict(plain.model.state_dict())
+    with torch.no_grad():
+        assert torch.isclose(
+            stable._forward_loss(batch), plain._forward_loss(batch)
+        )
+
+
+def test_stability_settings_are_range_checked(tmp_path):
+    for bad in (
+        {"stability_weight": -1.0},
+        {"stability_rows": 0},
+        {"stability_radius": 1.0},
+    ):
+        with pytest.raises(ValueError, match="Stability"):
+            _make_trainer(tmp_path, **bad)
+
+
+def test_gated_curriculum_holds_until_the_loop_is_stable(tmp_path):
+    t = _make_trainer(
+        tmp_path,
+        max_horizon=64,
+        stability_weight=1.0,
+        stability_gated_curriculum=True,
+    )
+    t.curriculum_start, t.curriculum_ramp = 8, 4
+    t._on_epoch_start(0)
+    first = t._cur_h
+    t._gate_open = False  # the held-out loop is not yet stable: it holds
+    t._on_epoch_start(1)
+    assert t._cur_h == first
+    t._gate_open = True  # stable: the stage advances
+    t._on_epoch_start(2)
+    assert t._cur_h > first
+
+
+def test_relative_stability_term_scales_with_mean_tracking(
+    tmp_path, monkeypatch
+):
+    import nn_motion_control.training.control as ctl
+
+    b, h = 4, 6
+    batch = (torch.zeros(b, 3, 4), torch.zeros(b, h, 1), torch.zeros(b, h, 1))
+    plain = _make_trainer(tmp_path)
+    rel = _make_trainer(tmp_path, stability_weight=2.0, stability_relative=True)
+    rel.model.load_state_dict(plain.model.state_dict())
+
+    def one_unstable(plant, policy, warmup, modes):
+        mags = torch.zeros(warmup.shape[0], modes)
+        mags[:, 0] = 1.0
+
+        return mags
+
+    monkeypatch.setattr(
+        ctl,
+        "closed_loop_analysis",
+        lambda *a: (one_unstable(*a), torch.zeros(a[2].shape[0], 1)),
+    )
+
+    for t in (plain, rel):
+        t._on_epoch_start(0)
+        t.model.train()
+    base = plain._forward_loss(batch)
+    # The first batch seeds the running mean with its own tracking loss.
+    assert torch.isclose(rel._forward_loss(batch), base * 3.0, rtol=1e-4)
+    # A batch tracking far better is still held to the running mean.
+    rel._tracking_mean = base.detach() * 100.0
+    loss = rel._forward_loss(batch)
+    mean = 0.99 * base * 100.0 + 0.01 * base
+    assert torch.isclose(loss, base + 2.0 * mean, rtol=1e-4)
+
+
+def test_gated_curriculum_needs_a_stability_weight(tmp_path):
+    with pytest.raises(ValueError, match="Stability_gated_curriculum"):
+        _make_trainer(tmp_path, stability_gated_curriculum=True)
+
+
+def test_every_mode_past_the_radius_is_penalised(tmp_path, monkeypatch):
+    import nn_motion_control.training.control as ctl
+
+    b, h = 4, 6
+    batch = (torch.zeros(b, 3, 4), torch.zeros(b, h, 1), torch.zeros(b, h, 1))
+    plain = _make_trainer(tmp_path)
+    two = _make_trainer(tmp_path, stability_weight=1.0, stability_modes=3)
+    two.model.load_state_dict(plain.model.state_dict())
+
+    def two_unstable(plant, policy, warmup, modes):
+        mags = torch.zeros(warmup.shape[0], modes)
+        mags[:, :2] = 1.0
+
+        return mags
+
+    monkeypatch.setattr(
+        ctl,
+        "closed_loop_analysis",
+        lambda *a: (two_unstable(*a), torch.zeros(a[2].shape[0], 1)),
+    )
+
+    for t in (plain, two):
+        t._on_epoch_start(0)
+        t.model.train()
+    base = plain._forward_loss(batch)
+    # Two modes, each one margin past the radius, cost twice one mode.
+    assert torch.isclose(two._forward_loss(batch), base + 2.0, rtol=1e-4)
+
+
+def test_gated_curriculum_can_resume_at_a_later_stage(tmp_path):
+    t = _make_trainer(
+        tmp_path,
+        max_horizon=64,
+        stability_weight=1.0,
+        stability_gated_curriculum=True,
+        curriculum_start_stage=3,
+    )
+    t.curriculum_start, t.curriculum_ramp = 8, 4
+    t._on_epoch_start(0)
+    assert t._curriculum_stage == 3
+    with pytest.raises(ValueError, match="Curriculum_start_stage"):
+        _make_trainer(tmp_path, curriculum_start_stage=2)
+
+
+def test_equilibrium_term_penalises_the_predicted_offset(tmp_path, monkeypatch):
+    import nn_motion_control.training.control as ctl
+
+    b, h = 4, 6
+    batch = (torch.zeros(b, 3, 4), torch.zeros(b, h, 1), torch.zeros(b, h, 1))
+    plain = _make_trainer(tmp_path)
+    eq = _make_trainer(tmp_path, equilibrium_weight=2.0)
+    eq.model.load_state_dict(plain.model.state_dict())
+
+    def settled_off(plant, policy, warmup, modes):
+        # Stable loops that settle 3 position units past the reference.
+        rows = warmup.shape[0]
+
+        return torch.full((rows, modes), 0.5), torch.full((rows, 1), 3.0)
+
+    monkeypatch.setattr(ctl, "closed_loop_analysis", settled_off)
+
+    for t in (plain, eq):
+        t._on_epoch_start(0)
+        t.model.train()
+    base = plain._forward_loss(batch)
+    # No Huber delta here, so the cost is the offset squared.
+    assert torch.isclose(eq._forward_loss(batch), base + 2.0 * 9.0, rtol=1e-4)
+
+
+def test_late_holds_continue_the_hold_they_were_cut_from(tmp_path):
+    t = _make_trainer(tmp_path, late_hold_fraction=0.5, late_hold_steps=7)
+    t.model.eval()
+    warmup = torch.randn(4, 3, 4) * 0.1
+    origin, _ = t.plant.seed_state(warmup)
+    h = 6
+    reference = torch.randn(4, h, 1)
+    ref_v = torch.randn(4, h, 1)
+    late, ref2, refv2, _ = t._late_holds(warmup, origin, reference, ref_v)
+    # The late rows hold their seed position, the rest are untouched.
+    assert torch.allclose(ref2[:2], origin[:2, None, :].expand(-1, h, -1))
+    assert torch.equal(ref2[2:], reference[2:])
+    assert bool((refv2[:2] == 0).all())
+    # Rolling on from the late window matches one long hold.
+    total = 7 + 5
+    with torch.no_grad():
+        hold = origin[:2, None, :].expand(-1, total, -1).contiguous()
+        long, _ = t.plant.closed_loop_rollout(warmup[:2], hold, t.policy, total)
+        on, _ = t.plant.closed_loop_rollout(
+            late[:2], hold[:, :5].contiguous(), t.policy, 5
+        )
+    torch.testing.assert_close(on, long[:, 7:])
+
+
+def test_late_hold_settings_are_checked(tmp_path):
+    with pytest.raises(ValueError, match="Late_hold"):
+        _make_trainer(tmp_path, late_hold_fraction=0.5)
+    with pytest.raises(ValueError, match="Late_hold_fraction"):
+        _make_trainer(tmp_path, late_hold_fraction=1.5, late_hold_steps=3)
+
+
+def test_high_frequency_variance_counts_only_the_band_above_the_cutoff():
+    from nn_motion_control.training.control import high_frequency_variance
+
+    rate, n = 1000.0, 1000
+    t = torch.arange(n) / rate
+    slow = 3.0 * torch.sin(2 * torch.pi * 10.0 * t)
+    fast = 2.0 * torch.sin(2 * torch.pi * 300.0 * t)
+    dacs = (slow + fast)[None, :, None]
+    # A sine of amplitude a has variance a^2 / 2: only the 300 Hz one counts.
+    var = high_frequency_variance(dacs, rate, above_hz=200.0)
+    assert torch.isclose(var, torch.tensor(2.0), rtol=1e-3)
+
+
+def test_hf_term_is_training_only_and_needs_a_rate(tmp_path):
+    b, h = 4, 6
+    batch = (torch.zeros(b, 3, 4), torch.zeros(b, h, 1), torch.zeros(b, h, 1))
+    plain = _make_trainer(tmp_path)
+    hf = _make_trainer(tmp_path, hf_weight=5.0, servo_rate_hz=10.0)
+    hf.model.load_state_dict(plain.model.state_dict())
+    hf.model.eval()
+    plain.model.eval()
+    with torch.no_grad():
+        assert torch.isclose(
+            hf._forward_loss(batch), plain._forward_loss(batch)
+        )
+    with pytest.raises(ValueError, match="Hf_weight"):
+        _make_trainer(tmp_path, hf_weight=1.0)
+
+
+def test_gate_stays_shut_on_a_chattering_hold(tmp_path):
+    t = _make_trainer(
+        tmp_path,
+        stability_weight=1.0,
+        stability_gated_curriculum=True,
+        gate_hold_error=10.0,
+        gate_command_std=1.0,
+    )
+    # Stable and on target, but the command chatters: the gate holds.
+    assert not t._gate_passes(0.5, 0.5, 0.0, 5.0)
+    assert t._gate_passes(0.5, 0.5, 0.0, 0.5)
+    assert not t._gate_passes(0.5, 0.5, 20.0, 0.5)
+    assert not t._gate_passes(0.5, 1.5, 0.0, 0.5)
+    with pytest.raises(ValueError, match="Gate_command_std"):
+        _make_trainer(tmp_path, gate_command_std=1.0)
+
+
+def test_relative_hf_term_scales_with_mean_tracking(tmp_path, monkeypatch):
+    import nn_motion_control.training.control as ctl
+
+    b, h = 4, 6
+    batch = (torch.zeros(b, 3, 4), torch.zeros(b, h, 1), torch.zeros(b, h, 1))
+    monkeypatch.setattr(
+        ctl, "high_frequency_variance", lambda *a: torch.tensor(1.0)
+    )
+    plain = _make_trainer(tmp_path)
+    rel = _make_trainer(
+        tmp_path, hf_weight=2.0, hf_relative=True, servo_rate_hz=10.0
+    )
+    rel.model.load_state_dict(plain.model.state_dict())
+
+    for t in (plain, rel):
+        t._on_epoch_start(0)
+        t.model.train()
+    base = plain._forward_loss(batch)
+    assert torch.isclose(rel._forward_loss(batch), base * 3.0, rtol=1e-4)
+
+
+def test_hf_term_can_cover_holds_only(tmp_path, monkeypatch):
+    import nn_motion_control.training.control as ctl
+
+    b, h = 4, 6
+    batch = (torch.zeros(b, 3, 4), torch.zeros(b, h, 1), torch.zeros(b, h, 1))
+    seen = []
+
+    def record(dacs, rate_hz, above_hz):
+        seen.append(dacs.shape[0])
+
+        return dacs.sum() * 0.0
+
+    def two_holds(origin, horizon, generator=None):
+        pos = origin[:, None, :].expand(-1, horizon, -1).clone()
+        pos[2:, horizon // 2 :] += 1.0
+
+        return pos, torch.zeros_like(pos)
+
+    monkeypatch.setattr(ctl, "high_frequency_variance", record)
+    t = _make_trainer(
+        tmp_path,
+        max_horizon=h,
+        hf_weight=1.0,
+        hf_holds_only=True,
+        servo_rate_hz=10.0,
+        reference_gen=two_holds,
+    )
+    t._on_epoch_start(0)
+    t.model.train()
+    t._forward_loss(batch)
+    # Only the two rows whose reference never moves are penalised.
+    assert seen == [2]
+
+
+def test_warm_start_adds_the_integral_tap_at_zero_weight(tmp_path):
+    from types import SimpleNamespace
+
+    from nn_motion_control.control.resource import QuantSpec
+    from nn_motion_control.training.control_run import warm_start
+
+    quant = [QuantSpec(16, 48), QuantSpec(16, 16)]
+    torch.manual_seed(0)
+    old = ControllerNet(4, 2, [4], quant)  # 2 axes x (error, tap)
+    bundle = {
+        "artifact_type": "controller",
+        "architecture": "mlp",
+        "features": ["error"],
+        "hidden": [4],
+        "error_scale": None,
+        "integral_lambdas": [0.9],
+        "quant": [{"weight_bits": 16, "act_bits": 48}] * 2,
+        "safe_range": torch.tensor([[-1.0, 1.0]] * 2),
+        "plant_checkpoint": "plant.pth",
+        "model_state_dict": old.state_dict(),
+    }
+    path = tmp_path / "ctrl.pth"
+    torch.save(bundle, path)
+    config = SimpleNamespace(
+        architecture="mlp",
+        axes=["x", "y"],
+        features=("error",),
+        hidden=[4],
+        error_scale=None,
+        error_clip=None,
+        integral_lambdas=[0.9],
+        integral_gain=0.01,
+        quant=quant,
+        safe_range=torch.tensor([[-1.0, 1.0]] * 2),
+        plant_checkpoint="plant.pth",
+    )
+    new = ControllerNet(6, 2, [4], quant)  # 2 axes x (error, tap, integral)
+    warm_start(new, config, str(path))
+    old.eval()
+    new.eval()
+    x = torch.randn(5, 4)
+    # Each axis's integral lands after its own taps, at zero weight.
+    wide = torch.stack(
+        [x[:, 0], x[:, 1], 9.0 * torch.randn(5), x[:, 2], x[:, 3]]
+        + [9.0 * torch.randn(5)],
+        dim=1,
+    )
+    assert torch.allclose(new(wide), old(x))
+    # A saved integral of a different gain is refused.
+    torch.save({**bundle, "integral_gain": 0.02}, path)
+    with pytest.raises(ValueError, match="warm-start"):
+        warm_start(new, config, str(path))
+
+
+def _family_gated(tmp_path, factor=2.0, floor=0.0):
+    # The settings' checks need a workspace reference: set them after.
+    t = _make_trainer(
+        tmp_path, stability_weight=1.0, stability_gated_curriculum=True
+    )
+    t.gate_family_factor, t.gate_family_floor = factor, floor
+
+    return t
+
+
+def test_family_gate_holds_a_stage_whose_moves_regress(tmp_path):
+    t = _family_gated(tmp_path)
+    # The first validation (the warm start) sets each family's best.
+    assert t._families_hold({"hold": 100.0, "move": 1000.0})
+    # Holds improve but moves are 3x their best: the gate stays shut.
+    assert not t._families_hold({"hold": 50.0, "move": 3000.0})
+    # Diverged rows count as infinite.
+    assert not t._families_hold({"hold": 50.0, "move": math.inf})
+    # A rejected epoch's numbers never become the bar.
+    assert t._family_best == {"hold": 100.0, "move": 1000.0}
+    assert t._families_hold({"hold": 150.0, "move": 1500.0})
+    # A passed stage's improvements do, so the factor cannot compound.
+    t._open_gate(True)
+    assert t._family_best == {"hold": 100.0, "move": 1000.0}
+    t._families_hold({"hold": 80.0, "move": 1900.0})
+    t._open_gate(True)
+    assert t._family_best == {"hold": 80.0, "move": 1000.0}
+
+
+def test_family_gate_floor_frees_a_near_zero_best(tmp_path):
+    t = _family_gated(tmp_path, floor=10.0)
+    assert t._families_hold({"hold": 0.0})
+    # 2 x 0 would lock the gate for good: the floor allows 0 + 10.
+    assert t._families_hold({"hold": 9.0})
+    assert not t._families_hold({"hold": 11.0})
+
+
+def test_family_gate_settings_are_checked(tmp_path):
+    with pytest.raises(ValueError, match="stability_gated_curriculum"):
+        _make_trainer(tmp_path, gate_family_factor=2.0)
+    gated = {"stability_weight": 1.0, "stability_gated_curriculum": True}
+    with pytest.raises(ValueError, match=">= 1"):
+        _make_trainer(tmp_path, gate_family_factor=0.5, **gated)
+    # Only a workspace reference has families to gate on.
+    with pytest.raises(ValueError, match="workspace reference"):
+        _make_trainer(tmp_path, gate_family_factor=2.0, **gated)
+    with pytest.raises(ValueError, match="Gate_family_floor"):
+        _make_trainer(tmp_path, gate_family_floor=-1.0)
+
+
+def test_family_gate_decides_after_validation(tmp_path, monkeypatch):
+    from nn_motion_control.training.trainer import Trainer
+
+    t = _family_gated(tmp_path)
+    monkeypatch.setattr(Trainer, "_validate_epoch", lambda self: 0.0)
+    scores = iter([{"move": 1000.0}, {"move": 3000.0}, {"move": 1500.0}])
+    monkeypatch.setattr(t, "_log_val_families", lambda: next(scores))
+    t._validate_epoch()  # the warm start: sets the best, decides nothing
+    assert not t._gate_open
+
+    for expected in (False, True):
+        # Stable at holds every epoch, the family check decides.
+        t._held_stable, t._gate_pending = True, True
+        t._validate_epoch()
+        assert t._gate_open is expected
+        assert not t._gate_pending
+
+
+def test_family_p95_counts_diverged_rows_as_infinite(tmp_path):
+    t = _family_gated(tmp_path)
+    n = 20
+    rms = torch.cat([torch.ones(n - 3), torch.full((3,), math.inf)])
+    zeros = torch.zeros(n)
+    t._val_rows = [(rms, zeros.long(), zeros, zeros)]
+    # 3 of 20 diverged is past the 95th percentile.
+    assert t._log_val_families()["hold"] == math.inf
+
+
+def test_late_holds_hand_their_integral_to_the_rollout(tmp_path):
+    t = _make_trainer(
+        tmp_path, late_hold_fraction=0.5, late_hold_steps=8, max_horizon=4
+    )
+    torch.manual_seed(0)
+    net = ControllerNet(2, 1, [4], [QuantSpec(32, 48), QuantSpec(32, 16)])
+    policy = NNPolicy(
+        net,
+        FeatureSpec(("error",)),
+        torch.tensor([[-10.0, 10.0]]),
+        1,
+        integral_gain=0.1,
+        integral_limit=100.0,
+    )
+    t.model, t.policy = net, policy
+    handed = []
+    original = policy.hold_over
+
+    def record(taps, rows):
+        handed.append((taps.clone(), rows.clone()))
+        original(taps, rows)
+
+    policy.hold_over = record
+    b = 4
+    warmup = torch.zeros(b, 3, 4)
+    warmup[:, 0] = 2.0  # held off its reference: the integral builds up
+    batch = (warmup, torch.zeros(b, 4, 1), torch.zeros(b, 4, 1))
+    t._on_epoch_start(0)
+    t.model.train()
+    t._forward_loss(batch)
+    assert len(handed) == 1
+    taps, rows = handed[0]
+    assert rows.tolist() == [0, 1]  # the late-hold half of the batch
+    assert taps.shape == (2, 1, 1) and bool((taps != 0).all())
+
+
+def test_late_holds_must_outlast_the_window(tmp_path):
+    t = _make_trainer(
+        tmp_path, late_hold_fraction=0.5, late_hold_steps=3, max_horizon=4
+    )
+    b = 4
+    batch = (torch.zeros(b, 3, 4), torch.zeros(b, 4, 1), torch.zeros(b, 4, 1))
+    t._on_epoch_start(0)
+    t.model.train()
+    with pytest.raises(ValueError, match="must exceed the plant window"):
+        t._forward_loss(batch)
+
+
+def test_rollback_restores_the_last_accepted_controller(tmp_path, monkeypatch):
+    from nn_motion_control.training.trainer import Trainer
+
+    t = _family_gated(tmp_path)
+    t.rollback_factor = 5.0
+    monkeypatch.setattr(Trainer, "_validate_epoch", lambda self: 0.0)
+    scores = iter(
+        [
+            {"move": 1000.0},  # warm start: the snapshot
+            {"move": 9000.0},  # collapsed (> 5x): roll back
+            {"move": 3000.0},  # held (> 2x) but not collapsed: keep going
+            {"move": 1200.0},  # accepted: the new snapshot
+        ]
+    )
+    monkeypatch.setattr(t, "_log_val_families", lambda: next(scores))
+    weight = t.model.linears[0].weight
+    lr = t.optimizer.param_groups[0]["lr"]
+
+    def epoch(held_stable=True):
+        t._held_stable, t._gate_pending = held_stable, True
+        t._validate_epoch()
+
+    t._validate_epoch()
+    saved = weight.detach().clone()
+    with torch.no_grad():
+        weight.add_(1.0)
+    epoch()
+    assert torch.equal(weight.detach(), saved)
+    assert t.optimizer.param_groups[0]["lr"] == pytest.approx(0.5 * lr)
+    assert t.rollbacks == 1
+    with torch.no_grad():
+        weight.add_(1.0)
+    epoch()
+    assert not torch.equal(weight.detach(), saved)  # no rollback
+    assert t.rollbacks == 1
+    epoch()
+    assert t._gate_open
+    snap = t._snapshot
+    assert snap is not None
+    assert torch.equal(snap["model"]["linears.0.weight"], weight.detach())
+
+
+def test_rollback_settings_are_checked(tmp_path):
+    gated = {"stability_weight": 1.0, "stability_gated_curriculum": True}
+    with pytest.raises(ValueError, match="needs a gate_family_factor"):
+        _make_trainer(tmp_path, rollback_factor=5.0, **gated)
+    with pytest.raises(ValueError, match="Rollback_lr_factor"):
+        _make_trainer(tmp_path, rollback_lr_factor=0.0)
+
+
+def _robust_frf():
+    return torch.tensor([10.0, 100.0]), torch.ones(
+        2, 1, 1, dtype=torch.complex64
+    )
+
+
+def test_robust_term_penalises_only_the_peak_above_its_target(
+    tmp_path, monkeypatch
+):
+    b, h = 4, 6
+    batch = (torch.zeros(b, 3, 4), torch.zeros(b, h, 1), torch.zeros(b, h, 1))
+    plain = _make_trainer(tmp_path)
+    robust = _make_trainer(
+        tmp_path,
+        robust_frf=_robust_frf(),
+        robust_weight=2.0,
+        robust_peak_db=6.0,
+        servo_rate_hz=10.0,
+    )
+    robust.model.load_state_dict(plain.model.state_dict())
+    bias = robust.model.linears[-1].bias
+
+    for t in (plain, robust):
+        t._on_epoch_start(0)
+        t.model.train()
+    base = plain._forward_loss(batch)
+    monkeypatch.setattr(robust, "_peaks_db", lambda w: torch.tensor([5.0]))
+    assert torch.isclose(robust._forward_loss(batch), base, rtol=1e-5)
+    monkeypatch.setattr(
+        robust,
+        "_peaks_db",
+        lambda w: torch.tensor([9.0]) + (bias.sum() - bias.sum().detach()),
+    )
+    loss = robust._forward_loss(batch)
+    # Three dB past the target: 2 x 3^2.
+    # Each training pass commits activation ranges, moving the next slightly.
+    assert torch.isclose(loss, base + 18.0, rtol=1e-3)
+    loss.backward()
+    assert bias.grad is not None and float(bias.grad.abs().sum()) > 0
+
+
+def test_robust_gate_and_settings(tmp_path):
+    t = _make_trainer(
+        tmp_path,
+        stability_weight=1.0,
+        stability_gated_curriculum=True,
+        robust_frf=_robust_frf(),
+        gate_peak_sensitivity_db=6.0,
+        servo_rate_hz=10.0,
+    )
+    assert t._gate_passes(0.5, 0.5, None, None, peak=5.0)
+    assert not t._gate_passes(0.5, 0.5, None, None, peak=7.0)
+    assert not t._gate_passes(0.5, 0.5, None, None)
+    with pytest.raises(ValueError, match="measured FRF"):
+        _make_trainer(tmp_path, robust_weight=1.0, servo_rate_hz=10.0)
+    with pytest.raises(ValueError, match="servo rate"):
+        _make_trainer(tmp_path, robust_weight=1.0, robust_frf=_robust_frf())
+
+
+def test_gate_radius_is_apart_from_the_penalty_target(tmp_path):
+    gated = {"stability_weight": 1.0, "stability_gated_curriculum": True}
+    t = _make_trainer(
+        tmp_path, stability_radius=0.9995, gate_radius=0.9997, **gated
+    )
+    assert t.stability_radius == 0.9995
+    # A median the penalty still pushes on passes the looser gate.
+    assert t._gate_passes(0.9996, 0.9999, None, None)
+    assert not t._gate_passes(0.9998, 0.9999, None, None)
+    # Without it the gate keeps the penalty's target.
+    plain = _make_trainer(tmp_path, stability_radius=0.9995, **gated)
+    assert not plain._gate_passes(0.9996, 0.9999, None, None)
+    with pytest.raises(ValueError, match="Gate_radius"):
+        _make_trainer(tmp_path, gate_radius=1.5, **gated)
+
+
+def test_lr_warmup_ramps_and_restarts_after_a_rollback(tmp_path, monkeypatch):
+    from nn_motion_control.training.trainer import Trainer
+
+    t = _make_trainer(tmp_path, lr_warmup_steps=4)
+    base = t.optimizer.param_groups[0]["lr"]
+    seen = []
+    monkeypatch.setattr(
+        Trainer,
+        "_optimizer_step",
+        lambda self: seen.append(self.optimizer.param_groups[0]["lr"]),
+    )
+
+    for _ in range(6):
+        t._optimizer_step()
+    assert seen[0] == pytest.approx(0.05 * base)
+    assert seen[:4] == sorted(seen[:4])
+    assert seen[4:] == [pytest.approx(base)] * 2
+    # A rollback halves the target and ramps up to it again.
+    t._snapshot = {
+        "model": t.model.state_dict(),
+        "optimizer": t.optimizer.state_dict(),
+    }
+    t.rollback_factor = 5.0
+    t._roll_back()
+    seen.clear()
+    for _ in range(5):
+        t._optimizer_step()
+    assert seen[0] == pytest.approx(0.05 * 0.5 * base)
+    assert seen[-1] == pytest.approx(0.5 * base)
+    with pytest.raises(ValueError, match="Lr_warmup_steps"):
+        _make_trainer(tmp_path, lr_warmup_steps=-1)
+
+
+def test_curriculum_is_done_at_the_last_of_its_schedules(tmp_path):
+    trainer = _make_trainer(tmp_path)
+    trainer.curriculum_ramp = 10
+    trainer.seed_curriculum = (1000.0, 20)
+    trainer.reference_gen = SimpleNamespace(curriculum_epochs=30)
+    trainer._curriculum_stage = 29
+    assert not trainer._curriculum_done()
+    trainer._curriculum_stage = 30
+    assert trainer._curriculum_done()
+
+
+def test_early_stopping_waits_for_the_curriculum(tmp_path, monkeypatch):
+    trainer = _make_trainer(tmp_path)
+    epochs, done_from = 8, 5
+    trainer.num_epochs = epochs
+    trainer.patience = 2
+    seen = []
+    monkeypatch.setattr(trainer, "_on_epoch_start", seen.append)
+    monkeypatch.setattr(trainer, "_train_epoch", lambda: 1.0)
+    # A flat validation loss: only the first epoch improves on it.
+    monkeypatch.setattr(trainer, "_validate_epoch", lambda: 1.0)
+    monkeypatch.setattr(trainer, "_save_checkpoint", lambda: None)
+    monkeypatch.setattr(
+        trainer, "_curriculum_done", lambda: seen[-1] >= done_from
+    )
+    trainer.train()
+    # Patience starts counting once the curriculum is done, at epoch 5.
+    assert seen == list(range(done_from + trainer.patience))
