@@ -1,0 +1,12 @@
+# The loop's timing around the stage model (janus stage_sim).
+servo_rate_hz = 10000
+# A command decided at a tick reaches the stage this much later,
+# then holds to the next one's.
+compute_s = 1.3e-05
+# The encoder reports at update_hz, the first at phase/update_hz
+# after t = 0, each seen on PandA's 1 us poll (rounded up to the us).
+# The NN reads the latest report, in whole counts of count_nm.
+encoder_update_hz = 15150.0
+encoder_phase = 0.3
+count_nm = 0.256
+poll_s = 1e-6

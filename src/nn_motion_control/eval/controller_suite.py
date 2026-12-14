@@ -52,6 +52,7 @@ from nn_motion_control.data.device_loader import RolloutWindowLoader
 from nn_motion_control.data_analysis.report import write_report
 from nn_motion_control.eval.replay import build_replay_batch
 from nn_motion_control.eval.tables import render_table
+from nn_motion_control.plant.modal import load_modal_plant
 from nn_motion_control.plant.plant import (
     ControlPolicy,
     Plant,
@@ -515,6 +516,11 @@ def run_suite(
     cfg = ControllerConfig(suite_config)
     plant_cfg = RunConfiguration(cfg.plant_config_path)
     plant = Plant.from_checkpoint(plant_cfg, cfg.plant_checkpoint, device)
+    if cfg.modal_plant is not None:
+        # Judge on the stage the controllers were trained for: the modal
+        # stage with the deployed timing (plant/modal.py), a fixed phase so
+        # every contender meets the same encoder pattern.
+        plant = cast(Plant, load_modal_plant(plant, cfg.modal_plant, phase=0))
     cases = suite_cases(cfg, plant_cfg, plant, device)
     drive, hardware = drive_case(
         pid_capture, plant, plant_cfg, list(cfg.axes), cfg.servo_rate_hz

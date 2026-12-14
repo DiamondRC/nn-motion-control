@@ -16,6 +16,7 @@ import math
 import os
 import time
 from datetime import datetime
+from pathlib import Path
 from typing import cast
 
 import h5py
@@ -53,6 +54,12 @@ from nn_motion_control.core.config import RunConfiguration
 from nn_motion_control.core.precision import strict_float32
 from nn_motion_control.core.seeding import seed_everything
 from nn_motion_control.data.device_loader import RolloutWindowLoader
+from nn_motion_control.plant.modal import (
+    LoopTiming,
+    ModalStage,
+    load_modal_plant,
+    loop_frf,
+)
 from nn_motion_control.plant.plant import (
     Plant,
     RolloutLayout,
@@ -697,12 +704,7 @@ class ControlRun:
             stability_plant=stability_plant,
             hold_scorer=self._hold_scorer(full_plant, loaders.val_loader),
             robust_frf=(
-                measured_frf(
-                    self.plant_config.datafile_dir,
-                    tuple(self.config.axes),
-                    self.config.servo_rate_hz,
-                    self.device,
-                )
+                self._robust_frf()
                 if float(train.get("robust_weight", 0.0)) > 0
                 or train.get("gate_peak_sensitivity_db") is not None
                 else None
@@ -803,9 +805,46 @@ class ControlRun:
 
     def _load_plant(self) -> Plant:
         self.plant_config = RunConfiguration(self.config.plant_config_path)
-        return Plant.from_checkpoint(
+        plant = Plant.from_checkpoint(
             self.plant_config, self.config.plant_checkpoint, self.device
         )
+        if self.config.modal_plant is None:
+            return plant
+        logger.info(
+            "Rolling out on the modal stage %s (the deployed timing)",
+            self.config.modal_plant,
+        )
+        return cast(
+            Plant,
+            load_modal_plant(
+                plant, self.config.modal_plant, phase=self.config.modal_phase
+            ),
+        )
+
+    def _robust_frf(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        The plant the robustness term closes the controller on: the
+        dataset's measured FRF, or with a modal plant its stage with the
+        deployed timing (plant.modal.loop_frf) at the same lines, the
+        measured one holding the identification's timing, not the loop's.
+        """
+
+        freqs, frf = measured_frf(
+            self.plant_config.datafile_dir,
+            tuple(self.config.axes),
+            self.config.servo_rate_hz,
+            self.device,
+        )
+        if self.config.modal_plant is None:
+            return freqs, frf
+        d = Path(self.config.modal_plant)
+        h = loop_frf(
+            ModalStage.load(d / "model.npz"),
+            LoopTiming.from_toml(d / "timing.toml"),
+            freqs.cpu().numpy(),
+        )
+
+        return freqs, torch.tensor(h, dtype=frf.dtype, device=frf.device)
 
     def _hold_scorer(self, plant: Plant, val_loader) -> HoldScorer | None:
         """

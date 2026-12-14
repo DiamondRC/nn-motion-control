@@ -136,6 +136,19 @@ class ControllerConfig:
             self.plant_config_path = self._resolve(plant["config"])
             self.plant_checkpoint = self._resolve(plant["checkpoint"])
 
+        # Optional: train and judge on a modal stage with the deployed
+        # loop's timing (plant/modal.py) instead of the learned plant's
+        # one-sample loop: {"dir": <janus-motus sim export-plant dir>,
+        # "phase": "random" | int}. The learned plant still supplies the
+        # seed windows, normalisation and the stability penalty's windows.
+        modal = cfg.get("modal_plant")
+        self.modal_plant: str | None = (
+            self._resolve(modal["dir"]) if modal is not None else None
+        )
+        self.modal_phase: str | int = (
+            modal.get("phase", "random") if modal is not None else "random"
+        )
+
         ctrl = cfg["controller"]
         self.features = tuple(ctrl["features"])
         FeatureSpec(self.features)  # validate names early
