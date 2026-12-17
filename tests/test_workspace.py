@@ -12,6 +12,9 @@ import torch
 from nn_motion_control.control.workspace import (
     COMMAND_FRACTION,
     FAMILIES,
+    PASS_MIN_LEG_S,
+    PASS_SPEED,
+    PASS_TURN_S,
     StageModel,
     WorkspaceLimits,
     WorkspaceReference,
@@ -24,6 +27,8 @@ NATURAL = (12.0, 13.0, 12.5)
 DAMPING = (0.1, 0.09, 0.095)
 BOX = 1.0e6
 SAFE = 1500.0
+# Every family, passes included (they are off unless weighted).
+ALL_FAMILIES = {"weights": {"pass": 1.0}}
 
 
 def _write_frf(path):
@@ -95,7 +100,7 @@ def _draw(gen_seed=0, b=512, h=2000, spec=None, origin=None, hold=None):
 
 
 def test_references_start_on_the_seed_inside_box_and_budget():
-    ref, origin, pos, vel = _draw()
+    ref, origin, pos, vel = _draw(spec=ALL_FAMILIES)
     assert torch.allclose(pos[:, 0], origin)
     assert bool((pos.abs() <= BOX + 1e-3).all())
     # The motion uses at most its share of each seed's command headroom.
@@ -108,6 +113,52 @@ def test_references_start_on_the_seed_inside_box_and_budget():
     # Every family is drawn.
     assert ref.last_families is not None
     assert set(ref.last_families.tolist()) == set(range(len(FAMILIES)))
+
+
+def test_passes_are_off_unless_weighted():
+    ref, _, _, _ = _draw()
+    assert ref.last_families is not None
+    assert FAMILIES.index("pass") not in set(ref.last_families.tolist())
+
+
+def test_passes_run_at_constant_speed_both_ways():
+    # 1 s from rest at the centre, passes at most 200 um long: every row
+    # reverses at least once at any speed.
+    b, h = 256, 10_000
+    spec = {
+        "weights": {name: float(name == "pass") for name in FAMILIES},
+        "amplitude": [10.0, 2.0e5],
+    }
+    origin = torch.zeros(b, 3)
+    _, _, pos, vel = _draw(spec=spec, b=b, h=h, origin=origin)
+    speed = vel.double().norm(dim=2) * RATE
+    # Away from the start and the reversals the speed is the drawn one, so
+    # the commonest speed of each row is in range and holds for most ticks.
+    cruise = speed.median(dim=1).values
+    lo, hi = PASS_SPEED
+    assert bool((cruise >= lo * 0.99).all() and (cruise <= hi * 1.01).all())
+    steady = ((speed - cruise[:, None]).abs() < 0.01 * cruise[:, None]).float()
+    turning = 2 * PASS_TURN_S / PASS_MIN_LEG_S
+    assert float(steady.mean(1).min()) > 1.0 - turning - 0.05
+    # The motion goes out and comes back along one direction.
+    disp = pos - origin[:, None, :]
+    direction = disp[:, h // 20] / disp[:, h // 20].norm(dim=1, keepdim=True)
+    along = (vel * direction[:, None, :]).sum(2)
+    assert bool(((along > 0).any(1) & (along < 0).any(1)).all())
+    across = vel - along[:, :, None] * direction[:, None, :]
+    assert float(across.abs().max()) < 1e-3 * float(vel.abs().max())
+
+
+def test_short_travel_slows_a_pass():
+    # A seed near the box edge has room for less than a leg at full speed.
+    spec = {
+        "weights": {name: float(name == "pass") for name in FAMILIES},
+        "pass_speed": [PASS_SPEED[1], PASS_SPEED[1]],
+    }
+    origin = torch.full((64, 3), BOX - 1.0e4)
+    _, _, pos, vel = _draw(spec=spec, b=64, h=5000, origin=origin)
+    assert bool((pos.abs() <= BOX + 1e-3).all())
+    assert float(vel.norm(dim=2).max()) * RATE < PASS_SPEED[1]
 
 
 def test_references_are_reproducible_from_the_generator():
@@ -208,3 +259,32 @@ def test_command_is_corrected_where_the_stage_responds_less(tmp_path):
     scale = stage.dynamic_scale(torch.tensor([2.0, 50.0, 150.0, 300.0]))
     assert torch.allclose(scale[:2], torch.ones(2, 3), atol=0.05)
     assert torch.allclose(scale[2:], torch.full((2, 3), 2.0), rtol=0.05)
+
+
+def test_passes_can_enter_sharply_and_hold_between_legs():
+    # Session-style lines: full speed within a few ms, a hold at each end.
+    b, h = 64, 10_000
+    turn, dwell = 0.003, 0.1
+    spec = {
+        "weights": {name: float(name == "pass") for name in FAMILIES},
+        "amplitude": [10.0, 2.0e5],
+        "pass_turn_s": turn,
+        "pass_dwell_s": dwell,
+    }
+    origin = torch.zeros(b, 3)
+    _, _, pos, vel = _draw(spec=spec, b=b, h=h, origin=origin)
+    speed = vel.double().norm(dim=2) * RATE
+    cruise = speed.amax(dim=1)
+    moving = speed > 0.99 * cruise[:, None]
+    still = speed < 1e-3 * cruise[:, None]
+    # The stage holds for about a dwell between legs and cruises otherwise,
+    # with little time spent changing speed.
+    assert float(still.float().mean()) > 0.2
+    changing = 1.0 - moving.float().mean(1) - still.float().mean(1)
+    assert float(changing.max()) < 0.1
+    # Legs alternate direction along one line.
+    disp = pos - origin[:, None, :]
+    direction = disp[:, h // 20] / disp[:, h // 20].norm(dim=1, keepdim=True)
+    along = (vel * direction[:, None, :]).sum(2)
+    assert bool(((along > 0).any(1) & (along < 0).any(1)).all())
+    assert bool((pos.abs() <= BOX + 1e-3).all())

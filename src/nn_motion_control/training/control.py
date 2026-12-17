@@ -96,6 +96,9 @@ DEFAULT_ROBUST_PEAK_DB = 6.0
 # The warm-up's starting share of the learning rate.
 WARMUP_START = 0.05
 DEFAULT_ROBUST_ROWS = 4
+# A row still moving faster than this at its end (position unit per tick)
+# is a moving operating point for the robustness term.
+ROBUST_MOVING_MIN_SPEED = 5.0
 GAP_EPS = 1e-12
 GROWTH_SEED_OFFSET = 1
 # A late gap below this share of the perturbation is the numerical floor.
@@ -109,6 +112,14 @@ VAL_DIVERGED = 1000.0
 VAL_PERCENTILE = 0.95
 # Command energy above this frequency (Hz) marks a limit cycle or thrash.
 VAL_THRASH_HZ = 200.0
+# The stage's ringing band (Hz): the validation log reports each family's
+# command content here. A whole-band measure on the deployed loop is
+# dominated by the encoder's report-rate alias (about 4.85 kHz), which
+# grows with speed and says nothing about the loop.
+VAL_RING_BAND_HZ = (150.0, 250.0)
+# The bands the ringing penalty prices on moving rows: the coupled x/z mode
+# (about 70-80 Hz in closed loop) and the ~200 Hz ring.
+RING_BANDS_HZ = ((70.0, 90.0), (150.0, 250.0))
 # The checkpoint consistency check holds this many validation seeds for
 # this many steps, with the in-memory controller and with the saved one.
 CHECK_ROWS = 64
@@ -216,6 +227,29 @@ def command_activity(
     share = high / power.sum(dim=1).clamp_min(GAP_EPS)
 
     return varying.std(dim=1).amax(dim=-1), share.amax(dim=-1)
+
+
+def band_command_rms(
+    dacs: torch.Tensor, rate_hz: float, band_hz: tuple[float, float]
+) -> torch.Tensor:
+    """
+    Per row of 'dacs' [B, T, A]: the command's RMS inside 'band_hz' (Hz)
+    after removing its linear trend (a move's hold command ramps with the
+    position), the largest across axes.
+    """
+
+    n = torch.arange(dacs.shape[1], device=dacs.device, dtype=dacs.dtype)
+    n = (n - n.mean())[None, :, None]
+    varying = dacs - dacs.mean(dim=1, keepdim=True)
+    slope = (varying * n).sum(dim=1, keepdim=True) / n.pow(2).sum()
+    varying = varying - slope * n
+    power = torch.fft.rfft(varying, dim=1).abs().pow(2)
+    freqs = torch.fft.rfftfreq(dacs.shape[1], 1.0 / rate_hz).to(dacs.device)
+    inside = (freqs >= band_hz[0]) & (freqs <= band_hz[1])
+    # One-sided spectrum to mean square, by Parseval.
+    mean_square = 2.0 * power[:, inside].sum(dim=1) / dacs.shape[1] ** 2
+
+    return mean_square.sqrt().amax(dim=-1)
 
 
 def high_frequency_variance(
@@ -345,6 +379,7 @@ class ControlTrainer(Trainer):
         growth_project_steps: int = 0,
         stability_weight: float = 0.0,
         stability_rows: int = DEFAULT_STABILITY_ROWS,
+        stability_every: int = 1,
         stability_radius: float = DEFAULT_STABILITY_RADIUS,
         stability_plant: Plant | None = None,
         stability_relative: bool = False,
@@ -359,6 +394,8 @@ class ControlTrainer(Trainer):
         hf_cutoff_hz: float = DEFAULT_HF_CUTOFF_HZ,
         hf_relative: bool = False,
         hf_holds_only: bool = False,
+        hf_moving_weight: float = 0.0,
+        ring_weight: float = 0.0,
         gate_command_std: float | None = None,
         servo_rate_hz: float | None = None,
         gate_family_factor: float | None = None,
@@ -370,6 +407,8 @@ class ControlTrainer(Trainer):
         robust_peak_db: float = DEFAULT_ROBUST_PEAK_DB,
         robust_rows: int = DEFAULT_ROBUST_ROWS,
         robust_relative: bool = False,
+        robust_moving_rows: int = 0,
+        robust_moving_weight: float | None = None,
         gate_peak_sensitivity_db: float | None = None,
         gate_radius: float | None = None,
         lr_warmup_steps: int = 0,
@@ -457,6 +496,14 @@ class ControlTrainer(Trainer):
             raise ValueError("Stability_radius must lie in (0, 1)")
         self.stability_weight = stability_weight
         self.stability_rows = stability_rows
+        # The loop's linearisation and its eigendecompositions cost more than
+        # the rollout itself, and the radius drifts over epochs, not
+        # batches: it may run on every Nth training batch only, its term
+        # scaled by N so the average push is unchanged.
+        if stability_every < 1:
+            raise ValueError("Stability_every must be >= 1")
+        self.stability_every = stability_every
+        self._stability_count = 0
         self.stability_radius = stability_radius
         # Every one of the leading modes past the radius is penalised, not
         # just the largest, so pushing one down cannot let the next take over.
@@ -522,11 +569,28 @@ class ControlTrainer(Trainer):
         # command is the right answer anyway. Over every row the cheapest way
         # to cut the term is to stop moving the command at all.
         self.hf_holds_only = hf_holds_only
+        # With holds only, the moving rows' own weight: far below the
+        # holds' one, it damps ringing during motion without the cheap way
+        # out of freezing the command.
+        if hf_moving_weight < 0:
+            raise ValueError("Hf_moving_weight must be >= 0")
+        if hf_moving_weight > 0 and not hf_holds_only:
+            raise ValueError("Hf_moving_weight needs hf_holds_only")
+        self.hf_moving_weight = hf_moving_weight
+        # Ringing in position on the moving rows, in RING_BANDS_HZ: the
+        # squared detrended band RMS (position unit) of each row's worst
+        # axis, summed over the bands and averaged over rows of every
+        # direction, so gain cannot hide in another band or direction.
+        if ring_weight < 0:
+            raise ValueError("Ring_weight must be >= 0")
+        self.ring_weight = ring_weight
         rate = servo_rate_hz or (
             controller_config.servo_rate_hz if controller_config else None
         )
-        if hf_weight > 0 and not rate:
-            raise ValueError("Hf_weight needs the servo rate")
+        if (
+            hf_weight > 0 or hf_moving_weight > 0 or ring_weight > 0
+        ) and not rate:
+            raise ValueError("The frequency penalties need the servo rate")
         self.servo_rate_hz = float(rate) if rate else None
         # The gate can also require the held-out holds to be quiet: median
         # command std under this (command unit), so the curriculum cannot
@@ -595,6 +659,24 @@ class ControlTrainer(Trainer):
         self.robust_peak_db = robust_peak_db
         self.robust_rows = robust_rows
         self.robust_relative = robust_relative
+        # The same check at moving operating points: the controller
+        # linearised where up to this many rows still moving end their
+        # rollout. A learned controller's local gain shifts with its speed
+        # and direction, and holds alone never see it.
+        if robust_moving_rows < 0:
+            raise ValueError("Robust_moving_rows must be >= 0")
+        if robust_moving_rows and not robust:
+            raise ValueError("Robust_moving_rows needs the robustness term")
+        self.robust_moving_rows = robust_moving_rows
+        # Its own weight (the holds' by default): moving points start far
+        # past the target, so at the holds' weight the term can swamp the
+        # tracking it is meant to protect.
+        moving_weight = robust_moving_weight
+        if moving_weight is None:
+            moving_weight = robust_weight
+        if moving_weight < 0:
+            raise ValueError("Robust_moving_weight must be >= 0")
+        self.robust_moving_weight = moving_weight
         self.gate_peak_sensitivity_db = gate_peak_sensitivity_db
         # Scores the controller's noisy holds after the warm start and each
         # stable epoch, keeping the best as '<save path>_best_hold'.
@@ -634,8 +716,11 @@ class ControlTrainer(Trainer):
             "equilibrium": torch.zeros((), device=self.device),
             "offset": torch.zeros((), device=self.device),
             "hf": torch.zeros((), device=self.device),
+            "ring": torch.zeros((), device=self.device),
             "robust": torch.zeros((), device=self.device),
             "peak": torch.zeros((), device=self.device),
+            "robust_moving": torch.zeros((), device=self.device),
+            "peak_moving": torch.zeros((), device=self.device),
         }
 
         # Normalise to mean 1 (like RolloutTrainer) so a focus vector
@@ -811,8 +896,17 @@ class ControlTrainer(Trainer):
             std, thrash = command_activity(
                 dacs[:b, -tail:], workspace.limits.rate_hz, VAL_THRASH_HZ
             )
+            ring = band_command_rms(
+                dacs[:b, -tail:], workspace.limits.rate_hz, VAL_RING_BAND_HZ
+            )
             self._val_rows.append(
-                (rms.detach(), families[:b], std.detach(), thrash.detach())
+                (
+                    rms.detach(),
+                    families[:b],
+                    std.detach(),
+                    thrash.detach(),
+                    ring.detach(),
+                )
             )
         n = positions.shape[0] - b
         # Pairs follow their base row: a diverged pair would otherwise bring
@@ -840,9 +934,13 @@ class ControlTrainer(Trainer):
             term = self.growth_weight * growth_penalty(growth)
             self._terms["growth"] += term.detach().float()
             loss = loss + term
+        analyse = False
+        if self.model.training:
+            analyse = self._stability_count % self.stability_every == 0
+            self._stability_count += 1
         if (
             (self.stability_weight > 0 or self.equilibrium_weight > 0)
-            and self.model.training
+            and analyse
             and isinstance(self.policy, NNPolicy)
         ):
             magnitudes, offsets = closed_loop_analysis(
@@ -873,8 +971,13 @@ class ControlTrainer(Trainer):
                 self._terms["equilibrium"] += eq.detach().float()
                 self._terms["offset"] += kept.detach().abs().mean().float()
                 term = term + eq
+            # Scaled up on the batches that run it, so its average over the
+            # epoch (and the logged one) is as if it ran every batch.
+            term = term * self.stability_every
             self._terms["stability"] += term.detach().float()
-            self._terms["radius"] += radius.detach().float().mean()
+            self._terms["radius"] += (
+                radius.detach().float().mean() * self.stability_every
+            )
             loss = loss + term
         if (
             self.robust_weight > 0
@@ -889,13 +992,46 @@ class ControlTrainer(Trainer):
             self._terms["robust"] += term.detach().float()
             self._terms["peak"] += peaks.detach().float().mean()
             loss = loss + term
+        moving = None
+        if self.robust_moving_weight > 0 and self.model.training:
+            moving = self._moving_peaks_db(ref_v[:b, -1], rows[:b])
+        if moving is not None:
+            excess = torch.relu(moving - self.robust_peak_db)
+            term = self.robust_moving_weight * excess.pow(2).mean()
+            if self.robust_relative and self._tracking_mean is not None:
+                term = term * self._tracking_mean
+            self._terms["robust_moving"] += term.detach().float()
+            self._terms["peak_moving"] += moving.detach().float().mean()
+            loss = loss + term
         # Added last, so the tracking log and running mean never see it.
-        penalised = rows
+        if self.ring_weight > 0 and self.model.training:
+            ref = reference[:b]
+            moving = rows & ~(ref == ref[:, :1]).flatten(1).all(dim=1)
+            if bool(moving.any()):
+                err = ref[moving] - positions[:b][moving]
+                rate = float(self.servo_rate_hz or 0)
+                ring = sum(
+                    band_command_rms(err, rate, band).pow(2)
+                    for band in RING_BANDS_HZ
+                )
+                term = self.ring_weight * cast(torch.Tensor, ring).mean()
+                self._terms["ring"] += term.detach().float()
+                loss = loss + term
+        groups = [(rows, self.hf_weight)]
         if self.hf_holds_only:
             ref = reference[:b]
-            penalised = rows & (ref == ref[:, :1]).flatten(1).all(dim=1)
-        if self.hf_weight > 0 and self.model.training and bool(penalised.any()):
-            hf = self.hf_weight * high_frequency_variance(
+            held = (ref == ref[:, :1]).flatten(1).all(dim=1)
+            groups = [
+                (rows & held, self.hf_weight),
+                (rows & ~held, self.hf_moving_weight),
+            ]
+
+        for penalised, weight in groups:
+            if weight <= 0 or not self.model.training:
+                continue
+            if not bool(penalised.any()):
+                continue
+            hf = weight * high_frequency_variance(
                 dacs[:b][penalised],
                 float(self.servo_rate_hz or 0),
                 self.hf_cutoff_hz,
@@ -1009,7 +1145,8 @@ class ControlTrainer(Trainer):
         logger.info(
             "Train terms: tracking %.4g, growth %.4g, stability %.4g "
             "(radius %.6f; equilibrium %.4g, predicted offset %.4g), high "
-            "frequency %.4g, robustness %.4g (peak sensitivity %.1f dB), rows "
+            "frequency %.4g, robustness %.4g (peak sensitivity %.1f dB), "
+            "moving robustness %.4g (peak %.1f dB), ringing %.4g, rows "
             "dropped as diverged %.1f%% (mean per batch, horizon %d, growth "
             "judged from %d)",
             float(self._terms["tracking"].item()) / n,
@@ -1021,6 +1158,9 @@ class ControlTrainer(Trainer):
             float(self._terms["hf"].item()) / n,
             float(self._terms["robust"].item()) / n,
             float(self._terms["peak"].item()) / n,
+            float(self._terms["robust_moving"].item()) / n,
+            float(self._terms["peak_moving"].item()) / n,
+            float(self._terms["ring"].item()) / n,
             PERCENT * float(self._terms["dropped"].item()) / n,
             self._cur_h,
             self.growth_min_horizon,
@@ -1251,15 +1391,17 @@ class ControlTrainer(Trainer):
         if not self._val_rows:
             return {}
 
-        rms, fam, std, thrash = (
+        rms, fam, std, thrash, ring = (
             torch.cat([row[k] for row in self._val_rows]).float().cpu()
-            for k in range(4)
+            for k in range(5)
         )
         logger.info(
             "Validation tail by family: error median / P95 (nm), diverged "
             "rows, command std median (counts), share of command energy "
-            "above %g Hz (median):",
+            "above %g Hz (median), command RMS in %g-%g Hz median / P95 "
+            "(counts, detrended):",
             VAL_THRASH_HZ,
+            *VAL_RING_BAND_HZ,
         )
 
         gate: dict[str, float] = {}
@@ -1292,7 +1434,7 @@ class ControlTrainer(Trainer):
             )
             logger.info(
                 "  %-7s %5d rows  %10.3g / %10.3g  %3d diverged  "
-                "std %7.3g  hf %4.2f",
+                "std %7.3g  hf %4.2f  ring %6.3g / %6.3g",
                 name,
                 sel.numel(),
                 med,
@@ -1300,6 +1442,12 @@ class ControlTrainer(Trainer):
                 diverged,
                 float(std[mask].nanmedian()),
                 float(thrash[mask].nanmedian()),
+                float(ring[mask].nanmedian()),
+                float(
+                    torch.nan_to_num(ring[mask], nan=math.inf).quantile(
+                        VAL_PERCENTILE
+                    )
+                ),
             )
 
         return gate
@@ -1401,6 +1549,49 @@ class ControlTrainer(Trainer):
         return self.gate_command_std is None or (
             activity is not None and activity < self.gate_command_std
         )
+
+    def _moving_peaks_db(
+        self, end_speed: torch.Tensor, tracked: torch.Tensor
+    ) -> torch.Tensor | None:
+        """
+        Peak sensitivity (dB) [K] of the controller closed on the measured
+        FRF, linearised at the last step of up to 'robust_moving_rows'
+        'tracked' [B] rows (a diverged row's state would make it NaN) whose
+        reference still moves at the end ('end_speed' [B, A], position unit
+        per tick), or None when there are none.
+        """
+
+        policy = self.policy
+        if not self.robust_moving_rows or not isinstance(policy, NNPolicy):
+            return None
+        inputs = policy.last_inputs
+        if inputs is None:
+            return None
+        speed = end_speed.norm(dim=-1)
+        rows = ((speed > ROBUST_MOVING_MIN_SPEED) & tracked).nonzero().flatten()
+        rows = rows[: self.robust_moving_rows]
+        if not rows.numel():
+            return None
+        freqs, frf = cast(tuple[torch.Tensor, torch.Tensor], self._robust_frf)
+        position, velocity, reference, ref_v, taps, command = inputs
+        peaks = []
+
+        for r in rows.tolist():
+            pick = slice(r, r + 1)
+            response = controller_response(
+                policy,
+                cast(torch.Tensor, position)[pick],
+                cast(torch.Tensor, command)[pick],
+                freqs,
+                cast(float, self.servo_rate_hz),
+                velocity=cast(torch.Tensor, velocity)[pick],
+                reference=cast(torch.Tensor, reference)[pick],
+                reference_velocity=cast(torch.Tensor, ref_v)[pick],
+                taps=None if taps is None else taps[pick],
+            )
+            peaks.append(sensitivity_peak_db(response, frf))
+
+        return torch.stack(peaks)
 
     def _peaks_db(self, warmup: torch.Tensor) -> torch.Tensor:
         """

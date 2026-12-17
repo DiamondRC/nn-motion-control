@@ -12,6 +12,10 @@ and its output path, and the hold feedforward:
    (the reference velocity is a backward difference, the training reference
    a central one).
 2. The error memory advances: three leaky averages and the clamped sum.
+   With an input history, each axis also takes 'history_taps' past
+   readings and past commands, 'history_stride' ticks apart, each minus
+   the latest (readings at Q.POS_FRAC, commands at Q.CMD_FRAC, before the
+   DAC's rounding), saturated to HISTORY_BITS.
 3. The features are normalised, then three dense layers (16-bit weights,
    24-bit hidden activations, ReLU) give the raw output, plus the integral
    output path.
@@ -51,6 +55,7 @@ INPUT_BITS = 19
 TAP_BITS = 26
 RAW_BITS = 29  # past tanh's range, so saturating it changes nothing
 MULT_BITS = 18  # rescaling multipliers, the DSP's narrow port
+HISTORY_BITS = 32  # history differences before normalisation
 # Piecewise-linear tanh over [0, TANH_RANGE), mirrored for negatives.
 TANH_RANGE = 8.0
 TANH_SEGMENTS = 1024
@@ -200,6 +205,9 @@ class FixedPointController:
     safe_lo: torch.Tensor  # [A] int counts
     safe_hi: torch.Tensor  # [A] int counts
     hold_gain: torch.Tensor  # [A, A] Q.HOLD_GAIN_FRAC
+    # Input history per axis (0 taps without one).
+    history_taps: int = 0
+    history_stride: int = 1
     tanh_values: torch.Tensor = field(default_factory=lambda: tanh_table()[0])
     tanh_slopes: torch.Tensor = field(default_factory=lambda: tanh_table()[1])
 
@@ -210,6 +218,10 @@ class FixedPointController:
     @property
     def n_features(self) -> int:
         return len(INPUT_FEATURES)
+
+    @property
+    def history_span(self) -> int:
+        return self.history_taps * self.history_stride
 
     @classmethod
     def from_checkpoint(cls, path: str) -> FixedPointController:
@@ -237,8 +249,13 @@ class FixedPointController:
         # constant error settles the average to the error itself, within
         # its rounding dead band.
         gain = (1 << COEF_FRAC) - decay
-        slot_frac = [FEATURE_FRAC[f] for f in features] + [TAP_FRAC] * (
-            decay.numel() + 1
+        history = bundle.get("history") or {"taps": 0, "stride": 1}
+        h_taps, h_stride = int(history["taps"]), int(history["stride"])
+        slot_frac = (
+            [FEATURE_FRAC[f] for f in features]
+            + [TAP_FRAC] * (decay.numel() + 1)
+            + [POS_FRAC] * h_taps
+            + [CMD_FRAC] * h_taps
         )
         mean = state["feat_mean"].double().view(n_axes, -1)
         std = state["feat_std"].double().view(n_axes, -1)
@@ -320,6 +337,8 @@ class FixedPointController:
             hold_gain=torch.round(
                 state["hold_gain"].double() * 2.0**HOLD_GAIN_FRAC
             ).long(),
+            history_taps=h_taps,
+            history_stride=h_stride,
         )
 
 
@@ -333,6 +352,10 @@ class ControllerState:
     reference: torch.Tensor  # [B, A] Q.POS_FRAC, last tick's
     command: torch.Tensor  # [B, A] Q.CMD_FRAC, before DAC rounding
     taps: torch.Tensor  # [B, A, T] Q.TAP_FRAC, the integral last
+    # History lines, newest first: slot i holds tick k-1-i ([B, A, 0]
+    # without a history).
+    reads: torch.Tensor  # [B, A, span] Q.POS_FRAC
+    commands: torch.Tensor  # [B, A, span] Q.CMD_FRAC, before DAC rounding
 
 
 def initial_state(
@@ -340,14 +363,20 @@ def initial_state(
     position: torch.Tensor,
     reference: torch.Tensor,
     command: torch.Tensor,
+    reading: torch.Tensor | None = None,
 ) -> ControllerState:
     """
     Take over from the command already holding the stage with empty error
     memory. 'position' and 'reference' are the previous tick's, so the first
-    velocities are measured. Inputs are integers in their formats.
+    velocities are measured. Inputs are integers in their formats. The
+    history lines start full of 'reading' (the first tick's position,
+    'position' if omitted) and of the held command, so every history input
+    starts at zero.
     """
 
     b = position.shape[0]
+    span = ctrl.history_span
+    reading = position if reading is None else reading
 
     return ControllerState(
         position.clone(),
@@ -360,6 +389,8 @@ def initial_state(
             dtype=torch.long,
             device=position.device,
         ),
+        reading[..., None].expand(-1, -1, span).clone(),
+        command[..., None].expand(-1, -1, span).clone(),
     )
 
 
@@ -412,7 +443,28 @@ def step(
 
     residual = state.command - hold
     feats = torch.stack([velocity, ref_velocity, clipped, residual], dim=-1)
-    x = torch.cat([feats, taps], dim=-1).reshape(position.shape[0], -1)
+    parts = [feats, taps]
+    if ctrl.history_span:
+        # Line slot i holds tick k-1-i, so tick k-stride*j sits at
+        # stride*j-1.
+        picks = torch.arange(
+            ctrl.history_stride - 1,
+            ctrl.history_span,
+            ctrl.history_stride,
+            device=dev,
+        )
+        parts.append(
+            saturate(
+                state.reads[..., picks] - position[..., None], HISTORY_BITS
+            )
+        )
+        parts.append(
+            saturate(
+                state.commands[..., picks] - state.command[..., None],
+                HISTORY_BITS,
+            )
+        )
+    x = torch.cat(parts, dim=-1).reshape(position.shape[0], -1)
     x = (x - ctrl.input_mean.to(dev)) * ctrl.input_mult.to(dev)
     x = saturate(round_shift(x, ctrl.input_shift.to(dev)), INPUT_BITS)
 
@@ -439,8 +491,14 @@ def step(
     command = round_shift(t * limit, OUTPUT_FRAC - CMD_FRAC) + hold
     command = torch.maximum(torch.minimum(command, hi), lo)
     dac = round_shift(command, CMD_FRAC)
+    reads = torch.cat([position[..., None], state.reads[..., :-1]], dim=-1)
+    commands = torch.cat([command[..., None], state.commands[..., :-1]], dim=-1)
+    if not ctrl.history_span:
+        reads, commands = state.reads, state.commands
 
-    return dac, ControllerState(position, reference, command, taps)
+    return dac, ControllerState(
+        position, reference, command, taps, reads, commands
+    )
 
 
 def to_fixed(x: torch.Tensor, frac: int) -> torch.Tensor:
@@ -506,4 +564,5 @@ class FixedPointPolicy:
             position - to_fixed(velocity, POS_FRAC),
             reference - to_fixed(reference_velocity, POS_FRAC),
             to_fixed(held, CMD_FRAC),
+            reading=position,
         )

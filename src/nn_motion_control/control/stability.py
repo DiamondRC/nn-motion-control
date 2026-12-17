@@ -47,6 +47,9 @@ def leading_magnitudes(
     with torch.no_grad():
         # Each eig gets its own copy: on CUDA this build's eig of a view (the
         # adjoint below) writes into the storage it shares with 'jacobian'.
+        # The left vectors take a second eig: in single precision inverse
+        # iteration and the inverse of the right vectors both lose them (a
+        # windowed loop's right vectors are near-singular).
         values, right = torch.linalg.eig(jacobian.clone())
         order = values.abs().argsort(descending=True)[: min(modes, len(values))]
         lam = values[order]
@@ -182,6 +185,7 @@ def closed_loop_analysis(
     command = plant.seed_command(warmup)
     n_axes = position.shape[1]
     n_taps = policy.n_taps
+    width_s = getattr(policy, "state_width", n_taps)
     window_size = warmup.shape[1] * warmup.shape[2]
     width = warmup.shape[2]
     # The window's newest position entry for each axis.
@@ -191,7 +195,7 @@ def closed_loop_analysis(
     )
     # Each axis's true integral, the last of its taps.
     integral = (
-        [window_size + a * n_taps + n_taps - 1 for a in range(n_axes)]
+        [window_size + a * width_s + n_taps - 1 for a in range(n_axes)]
         if getattr(policy, "has_integral", False)
         else []
     )
@@ -205,15 +209,15 @@ def closed_loop_analysis(
 
             def loop(z: torch.Tensor, reference=reference) -> torch.Tensor:
                 window = z[:window_size].reshape(1, *warmup.shape[1:])
-                taps = z[window_size : window_size + n_axes * n_taps]
-                last = z[window_size + n_axes * n_taps :].reshape(1, n_axes)
+                taps = z[window_size : window_size + n_axes * width_s]
+                last = z[window_size + n_axes * width_s :].reshape(1, n_axes)
                 p, v = plant.observe(window)
                 u, taps_next = policy.step(
                     p,
                     v,
                     reference,
                     torch.zeros_like(reference),
-                    taps.reshape(1, n_axes, n_taps) if n_taps else None,
+                    taps.reshape(1, n_axes, width_s) if width_s else None,
                     last,
                 )
                 parts = [plant.one_step(window, u).reshape(-1)]
@@ -226,7 +230,7 @@ def closed_loop_analysis(
             z0 = torch.cat(
                 [
                     warmup[b].reshape(-1),
-                    warmup.new_zeros(n_axes * n_taps),
+                    hold_state(policy, position[b], command[b]),
                     command[b],
                 ]
             )
@@ -238,6 +242,25 @@ def closed_loop_analysis(
         policy.net.train(training)
 
     return torch.stack(rows), torch.stack(offsets)
+
+
+def hold_state(
+    policy: NNPolicy, position: torch.Tensor, command: torch.Tensor
+) -> torch.Tensor:
+    """
+    The controller state [A * state_width] at a hold: the taps at rest, the
+    history lines full of the held reading 'position' [A] and of the
+    command [A] holding it, as a hold the controller has sat at for a while.
+    """
+
+    taps = getattr(policy, "n_taps", 0)
+    span = getattr(policy, "history_span", 0)
+    parts = [position.new_zeros(position.shape[0], taps)]
+    if span:
+        parts.append(position[:, None].expand(-1, span))
+        parts.append(command.to(position)[:, None].expand(-1, span))
+
+    return torch.cat(parts, dim=1).reshape(-1)
 
 
 def closed_loop_magnitudes(
@@ -271,12 +294,19 @@ def controller_response(
     command: torch.Tensor,
     freqs: torch.Tensor,
     servo_rate_hz: float,
+    velocity: torch.Tensor | None = None,
+    reference: torch.Tensor | None = None,
+    reference_velocity: torch.Tensor | None = None,
+    taps: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """
-    The controller's frequency response [F, A, A] at a hold: command per
-    measured position (command unit per position unit) at each frequency
-    'freqs' [F] (Hz), linearised at 'position' [1, A] held on its reference
-    with the command [1, A] holding it and the taps at rest.
+    The controller's frequency response [F, A, A]: command per measured
+    position (command unit per position unit) at each frequency 'freqs'
+    [F] (Hz), linearised at an operating point. By default that is a hold:
+    'position' [1, A] on its reference, the command [1, A] holding it, no
+    velocity, the taps at rest and the history lines full of the hold
+    ('hold_state'). A moving point sets its 'velocity', 'reference',
+    'reference_velocity' (each [1, A]) and its state 'taps' [1, A, n].
 
     One step is a linear system in the position, its first difference (the
     velocity input) and the state (the taps and the fed-back command), so
@@ -285,9 +315,18 @@ def controller_response(
     'closed_loop_analysis'.
     """
 
-    n_axes, n_taps = position.shape[1], policy.n_taps
-    n_state = n_axes * n_taps
+    n_axes = position.shape[1]
+    width = getattr(policy, "state_width", policy.n_taps)
+    n_state = n_axes * width
     zero = torch.zeros_like(position)
+    vel = zero if velocity is None else velocity
+    ref = position if reference is None else reference
+    ref_v = zero if reference_velocity is None else reference_velocity
+    tap0 = (
+        hold_state(policy, position[0], command[0])
+        if taps is None or not width
+        else taps.reshape(-1).to(position)
+    )
 
     def step(x: torch.Tensor) -> torch.Tensor:
         # x stacks the position, the velocity, the taps and the last command.
@@ -297,18 +336,16 @@ def controller_response(
         out, nxt = policy.step(
             p,
             v,
-            position,
-            zero,
-            taps.reshape(1, n_axes, n_taps) if n_taps else None,
+            ref,
+            ref_v,
+            taps.reshape(1, n_axes, width) if width else None,
             u,
         )
         parts = [] if nxt is None else [nxt.reshape(-1)]
 
         return torch.cat([*parts, out.reshape(-1)])
 
-    x0 = torch.cat(
-        [position[0], zero[0], position.new_zeros(n_state), command[0]]
-    )
+    x0 = torch.cat([position[0], vel[0], tap0, command[0]])
     training = policy.net.training
     policy.net.eval()
     try:

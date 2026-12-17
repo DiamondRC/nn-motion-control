@@ -253,11 +253,22 @@ class ControllerConfig:
             raise ValueError(
                 "The command_residual feature needs hold_feedforward"
             )
+        # Optional decimated input history per axis: 'taps' past readings
+        # and past commands, 'stride' ticks apart (see 'NNPolicy').
+        history = ctrl.get("history")
+        self.history_taps = 0 if history is None else int(history["taps"])
+        self.history_stride = (
+            1 if history is None else int(history.get("stride", 1))
+        )
+        if self.history_taps < 0 or self.history_stride < 1:
+            raise ValueError("History taps must be >= 0 and stride >= 1")
+        if self.history_taps and self.recurrent is not None:
+            raise ValueError("History is only supported on the MLP")
         # Steps the gradient may run back through the fed-back command, 0
         # cutting it at every step (a training setting, not deployed).
         self.command_backprop_steps = int(ctrl.get("command_backprop_steps", 0))
 
-        per_axis = len(self.features) + self.n_taps
+        per_axis = len(self.features) + self.n_taps + 2 * self.history_taps
         self.in_features = len(self.axes) * (per_axis + self.n_state)
         self.out_features = len(self.axes)
         self._dac_name = _command_channel(self.system)
@@ -322,6 +333,7 @@ def _make_net(
     integral_gain: float | None = None,
     integral_output_init: float | None = None,
     hold_gain: torch.Tensor | None = None,
+    history_taps: int = 0,
 ) -> ControllerNetwork:
     # Shared by a fresh build and a checkpoint rebuild so both agree.
     if recurrent is not None:
@@ -337,7 +349,7 @@ def _make_net(
             feat_std=feat_std,
         )
     taps = len(integral_lambdas) + (integral_gain is not None)
-    in_features = n_axes * (len(features) + taps)
+    in_features = n_axes * (len(features) + taps + 2 * history_taps)
 
     return ControllerNet(
         in_features,
@@ -365,6 +377,8 @@ def _make_policy(
     command_backprop_steps: int = 0,
     integral_gain: float | None = None,
     integral_limit: float | None = None,
+    history_taps: int = 0,
+    history_stride: int = 1,
 ) -> ControllerPolicy:
     if isinstance(net, RecurrentControllerNet):
         return RecurrentPolicy(net, FeatureSpec(features), safe_range, n_axes)
@@ -379,6 +393,8 @@ def _make_policy(
         command_backprop_steps=command_backprop_steps,
         integral_gain=integral_gain,
         integral_limit=integral_limit,
+        history_taps=history_taps,
+        history_stride=history_stride,
     )
 
 
@@ -417,6 +433,7 @@ def build_controller_net(
         integral_gain=config.integral_gain,
         integral_output_init=config.integral_output_init,
         hold_gain=hold_gain,
+        history_taps=config.history_taps,
     )
 
 
@@ -438,6 +455,8 @@ def build_policy(
         config.command_backprop_steps,
         config.integral_gain,
         config.integral_limit,
+        config.history_taps,
+        config.history_stride,
     )
 
 
@@ -520,6 +539,11 @@ def save_controller_checkpoint(
         "integral_lambdas": list(config.integral_lambdas),
         "integral_gain": config.integral_gain,
         "integral_limit": config.integral_limit,
+        "history": (
+            {"taps": config.history_taps, "stride": config.history_stride}
+            if config.history_taps
+            else None
+        ),
         "integral_output_init": config.integral_output_init,
         "hold_feedforward": config.hold_feedforward,
         "sensor": dict(config.sensor),
@@ -560,6 +584,17 @@ def save_controller_checkpoint(
         "safe_range": config.safe_range.cpu().tolist(),
         "actuator": dict(config.actuator),
     }
+    if config.history_taps:
+        sidecar["history"] = {
+            "taps": config.history_taps,
+            "stride": config.history_stride,
+            "inputs": "per axis after the integrator taps: reading[k - "
+            "stride*j] - reading[k] for j = 1..taps, then command[k - "
+            "stride*j] - command[k-1] for j = 1..taps (command = previous "
+            "bounded output before DAC rounding)",
+            "init": "each line starts full of the first reading and the "
+            "command holding the stage, so every history input starts at 0",
+        }
     if "command" in config.features:
         # The command input is the controller's own previous output: the
         # bounded value before any DAC rounding, held in a register that
@@ -611,6 +646,7 @@ class Controller:
         lambdas = bundle.get("integral_lambdas", [])
         gain = bundle.get("integral_gain")
         spec = bundle.get("recurrent")
+        history = bundle.get("history") or {"taps": 0, "stride": 1}
         net = _make_net(
             len(axes),
             features,
@@ -628,6 +664,7 @@ class Controller:
                 if bundle.get("hold_feedforward", False)
                 else None
             ),
+            history_taps=int(history["taps"]),
         ).to(device)
         if (
             bundle.get("hold_feedforward", False)
@@ -649,6 +686,8 @@ class Controller:
             bundle.get("error_clip"),
             integral_gain=gain,
             integral_limit=bundle.get("integral_limit"),
+            history_taps=int(history["taps"]),
+            history_stride=int(history["stride"]),
         )
 
         return cls(net, policy)

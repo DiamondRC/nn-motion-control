@@ -497,6 +497,8 @@ class NNPolicy:
         command_backprop_steps: int = 0,
         integral_gain: float | None = None,
         integral_limit: float | None = None,
+        history_taps: int = 0,
+        history_stride: int = 1,
     ):
         if integral_gain is not None and integral_gain <= 0:
             raise ValueError(f"Integral_gain must be > 0, got {integral_gain}")
@@ -520,11 +522,29 @@ class NNPolicy:
         if error_clip is not None and error_clip <= 0:
             raise ValueError(f"Error_clip must be > 0, got {error_clip}")
         self.error_clip = error_clip
-        expected = n_axes * (features.count + taps)
+        if history_taps < 0 or history_stride < 1:
+            raise ValueError(
+                "History_taps must be >= 0 and history_stride >= 1"
+            )
+        # Decimated input history, per axis: 'history_taps' past readings
+        # and past commands, 'history_stride' ticks apart, each relative to
+        # the latest. A memoryless law sees a mode's amplitude but not its
+        # phase. A few milliseconds of history lets it damp the stage's
+        # coupled modes rather than only trading one against another.
+        self.history_taps = history_taps
+        self.history_stride = history_stride
+        # Line slot i holds tick k-1-i, so tick k-stride*j sits at
+        # stride*j-1: the slots both lines are read at, as state indices.
+        n_lines = len(integral_lambdas or []) + (integral_gain is not None)
+        span = history_taps * history_stride
+        lags = torch.arange(history_taps) * history_stride + history_stride - 1
+        self._history_index = torch.cat([n_lines + lags, n_lines + span + lags])
+        self._history_cache: dict[torch.device, torch.Tensor] = {}
+        expected = n_axes * (features.count + taps + 2 * history_taps)
         if net.dims[0] != expected:
             raise ValueError(
-                f"Controller input {net.dims[0]} != axes*(features+integral) "
-                f"{expected}"
+                f"Controller input {net.dims[0]} != axes*(features+integral"
+                f"+2*history) {expected}"
             )
         check_safe_range(safe_range, n_axes)
         self.net = net
@@ -553,16 +573,38 @@ class NNPolicy:
         # in command units, the raw output in units of the half range.
         self._half = (safe_range[:, 1] - safe_range[:, 0]) / 2
         self._s: torch.Tensor | None = None
+        # Rows whose history lines start empty and fill from their first
+        # reading and command (see '__call__').
+        self._fresh: torch.Tensor | None = None
         # Taps the next reset starts chosen rows from (see 'hold_over').
         self._held: tuple[torch.Tensor, torch.Tensor] | None = None
         # The last command issued, fed back when 'command' is a feature.
         self._u: torch.Tensor | None = None
+        # The last step's inputs, detached: (position, velocity, reference,
+        # reference velocity, taps, previous command), an operating point
+        # to linearise the controller at.
+        self.last_inputs: tuple[torch.Tensor | None, ...] | None = None
 
     @property
     def n_taps(self) -> int:
         """Integrator taps per axis (0 without integral action)."""
 
         return 0 if self._lambda is None else self._lambda.numel()
+
+    @property
+    def history_span(self) -> int:
+        """Ticks each history line keeps (0 without history)."""
+
+        return self.history_taps * self.history_stride
+
+    @property
+    def state_width(self) -> int:
+        """
+        Controller state per axis: the integrator taps, then the reading
+        line, then the command line (newest first, 'history_span' each).
+        """
+
+        return self.n_taps + 2 * self.history_span
 
     @property
     def has_integral(self) -> bool:
@@ -576,15 +618,15 @@ class NNPolicy:
 
     @property
     def taps(self) -> torch.Tensor | None:
-        """The error-memory state [B, A, n_taps] after the last step."""
+        """The controller state [B, A, state_width] after the last step."""
 
         return self._s
 
     def hold_over(self, taps: torch.Tensor, rows: torch.Tensor) -> None:
         """
-        Start the next rollout's 'rows' from 'taps' [len(rows), A, n_taps]
-        instead of at rest, once: a rollout continued from where another
-        ended keeps its integral.
+        Start the next rollout's 'rows' from 'taps' [len(rows), A,
+        state_width] instead of at rest, once: a rollout continued from where
+        another ended keeps its integral and its history.
         """
 
         self._held = (taps.detach(), rows)
@@ -600,15 +642,19 @@ class NNPolicy:
             self._s = bound_row_gradient(self._s, limit)
 
     def reset(self, batch: int, device: torch.device | str) -> None:
-        """Clear the integrator state at the start of a rollout."""
+        """Clear the controller state at the start of a rollout."""
 
-        if self._lambda is not None:
+        self._fresh = None
+        if self.state_width:
             self._s = torch.zeros(
-                batch, self.n_axes, self._lambda.numel(), device=device
+                batch, self.n_axes, self.state_width, device=device
             )
+            self._fresh = torch.ones(batch, dtype=torch.bool, device=device)
             if self._held is not None:
                 taps, rows = self._held
-                self._s[rows.to(self._s.device)] = taps.to(self._s)
+                rows = rows.to(self._s.device)
+                self._s[rows] = taps.to(self._s)
+                self._fresh[rows] = False
         self._held = None
         self._u = torch.zeros(batch, self.n_axes, device=device)
         self._step = 0
@@ -629,11 +675,13 @@ class NNPolicy:
         reference_velocity: torch.Tensor,
         taps: torch.Tensor | None,
         command: torch.Tensor,
+        cut: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """
-        One step as a pure function of the controller state: the integrator
-        taps [B, A, n_tau] (None without integral taps) and the previous
-        command [B, A]. Returns the command and the advanced taps.
+        One step as a pure function of the controller state [B, A,
+        state_width] (None without one) and the previous command [B, A].
+        Returns the command and the advanced state. 'cut' detaches the
+        command line, as the fed-back command is cut.
         """
 
         hold = self.hold_command(reference)
@@ -646,6 +694,12 @@ class NNPolicy:
             command.to(position.dtype),
             hold,
         )
+        state = taps
+        lines = None
+        if state is not None and self.history_span:
+            span, n = self.history_span, self.n_taps
+            lines = (state[..., n : n + span], state[..., n + span :])
+            taps = state[..., :n] if n else None
         if self._lambda is not None and taps is not None:
             lam = self._lambda.to(position.device, position.dtype)
             gain = cast(torch.Tensor, self._gain).to(
@@ -666,6 +720,24 @@ class NNPolicy:
                 )
             base = x.reshape(x.shape[0], self.n_axes, -1)  # [B, A, F]
             x = torch.cat([base, taps], dim=-1).reshape(x.shape[0], -1)
+        if lines is not None:
+            # One gather for both lines' read slots, less the latest reading
+            # and command: few kernels, since this runs every tick.
+            index = self._history_cache.get(position.device)
+            if index is None:
+                index = self._history_index.to(position.device)
+                self._history_cache[position.device] = index
+            h = self.history_taps
+            latest = torch.cat(
+                [
+                    position[..., None].expand(-1, -1, h),
+                    command.to(position.dtype)[..., None].expand(-1, -1, h),
+                ],
+                dim=-1,
+            )
+            lagged = cast(torch.Tensor, state)[..., index] - latest
+            base = x.reshape(x.shape[0], self.n_axes, -1)
+            x = torch.cat([base, lagged], dim=-1).reshape(x.shape[0], -1)
         raw = self.net(x)
         gain = getattr(self.net, "integral_out", None)
         if gain is not None and self._sum and taps is not None:
@@ -682,6 +754,21 @@ class NNPolicy:
             lo, hi = self._lo.to(out), self._hi.to(out)
             total = out + hold
             out = total + (total.clamp(lo, hi) - total).detach()
+        if lines is not None:
+            reads, cmds = lines
+            issued = out[..., None]
+            older = cmds[..., :-1].to(out.dtype)
+            if cut:
+                issued, older = issued.detach(), older.detach()
+            parts = [
+                position[..., None].to(out.dtype),
+                reads[..., :-1].to(out.dtype),
+                issued,
+                older,
+            ]
+            if taps is not None:
+                parts.insert(0, taps.to(out.dtype))
+            taps = torch.cat(parts, dim=-1)
 
         return out, taps
 
@@ -713,8 +800,35 @@ class NNPolicy:
                 f"Previous command {tuple(self._u.shape)} does not match the "
                 f"batch {tuple(position.shape)}, reset the policy first"
             )
-        if self._lambda is not None and self._s is None:
+        if self.state_width and self._s is None:
             self.reset(position.shape[0], position.device)
+        if self.history_span and self._fresh is not None:
+            if bool(self._fresh.any()):
+                # A fresh row's lines start full of its first reading and the
+                # command holding it, so every history input starts at zero
+                # and taking over stays bumpless.
+                s = cast(torch.Tensor, self._s).clone()
+                n, span = self.n_taps, self.history_span
+                rows = self._fresh
+                s[rows, :, n : n + span] = position[rows][..., None].to(s)
+                s[rows, :, n + span :] = self._u[rows][..., None].to(s)
+                self._s = s
+            self._fresh = None
+        self.last_inputs = tuple(
+            None if x is None else x.detach()
+            for x in (
+                position,
+                velocity,
+                reference,
+                reference_velocity,
+                self._s,
+                self._u,
+            )
+        )
+        n = self.command_backprop_steps
+        cut = n == 0 or (self._step + 1) % n == 0
+        # The command line is a measured input like the fed-back command,
+        # cut at the same steps.
         command, self._s = self.step(
             position,
             velocity,
@@ -722,10 +836,9 @@ class NNPolicy:
             reference_velocity,
             self._s,
             self._u,
+            cut=cut,
         )
         self._step += 1
-        n = self.command_backprop_steps
-        cut = n == 0 or self._step % n == 0
         self._u = command.detach() if cut else command
 
         return command

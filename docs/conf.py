@@ -119,7 +119,10 @@ linkcheck_ignore = [r"http://localhost:\d+/"]
 
 # Set copy-button to ignore python and bash prompts
 # https://sphinx-copybutton.readthedocs.io/en/latest/use.html#using-regexp-prompt-identifiers
-copybutton_prompt_text = r">>> |\.\.\. |\$ |In \[\d*\]: | {2,5}\.\.\.: | {5,8}: "
+copybutton_prompt_text = (
+    r">>> |\.\.\. |\$ |In \[\d*\]: "
+    r"| {2,5}\.\.\.: | {5,8}: "
+)
 copybutton_prompt_is_regexp = True
 
 # -- Options for HTML output -------------------------------------------------
@@ -172,7 +175,7 @@ html_theme_options = {
     "navigation_with_keys": False,
 }
 
-# A dictionary of values to pass into the template engine’s context for all pages
+# Values passed into the template engine's context for all pages
 html_context = {
     "github_user": github_user,
     "github_repo": github_repo,

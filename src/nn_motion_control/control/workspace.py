@@ -29,7 +29,11 @@ FAMILIES = (
     "helix",
     "raster",
     "smooth",
+    "pass",
 )
+# Families left out unless a spec weights them, so older specs draw as
+# they always have.
+DEFAULT_WEIGHTS = {"pass": 0.0}
 
 # Travel kept clear of each measured end-stop (position unit, nm).
 DEFAULT_MARGIN = 100_000.0
@@ -88,6 +92,17 @@ TRIANGLE_ROUNDING = 0.98
 # A raster's fast triangle runs this many times slower than the drawn rate,
 # so its harmonics stay inside REFERENCE_MAX_HZ.
 RASTER_HARMONICS = 5.0
+# Constant-speed passes: back and forth along one direction at a speed
+# drawn from this range (position unit per second, 0.5 to 3 mm/s in nm),
+# as the stage's own line and injection tests run. Each start and reversal
+# is a minimum-jerk change of velocity over PASS_TURN_S, and a leg lasts at
+# least PASS_MIN_LEG_S, slower where the travel is short.
+PASS_SPEED = (5.0e5, 3.0e6)
+PASS_TURN_S = 0.02
+PASS_MIN_LEG_S = 0.1
+# A pass's reach along its direction, as a share of its length: a margin
+# over the path's own extent, which the turns keep within [0, 1].
+PASS_REACH = (-0.1, 1.1)
 # Floors for norms and ratios before dividing.
 EPS = 1e-12
 
@@ -263,7 +278,8 @@ class WorkspaceReference:
     FAMILIES across the workspace.
 
     'spec' may set 'amplitude' and 'frequency_hz' ranges, per-family
-    'weights' and an 'amplitude_curriculum' ({"start": nm, "epochs": n})
+    'weights' (DEFAULT_WEIGHTS, else 1), 'pass_speed' (PASS_SPEED) and an
+    'amplitude_curriculum' ({"start": nm, "epochs": n})
     that widens the amplitude ceiling geometrically from 'start' over
     'epochs'. 'set_epoch' moves it, None is the full range (validation).
     After each call 'last_families' holds every row's family index.
@@ -288,8 +304,23 @@ class WorkspaceReference:
             raise ValueError("Workspace frequency_hz must be 0 < lo < hi")
         weights = spec.get("weights", {})
         self.weights = torch.tensor(
-            [float(weights.get(name, 1.0)) for name in FAMILIES]
+            [
+                float(weights.get(name, DEFAULT_WEIGHTS.get(name, 1.0)))
+                for name in FAMILIES
+            ]
         )
+        self.pass_speed = tuple(
+            float(v) for v in spec.get("pass_speed", PASS_SPEED)
+        )
+        # The stage's own line tests enter a pass at its full speed within
+        # a few milliseconds and stop as sharply, holding between passes:
+        # 'pass_turn_s' sets the speed changes, 'pass_dwell_s' the hold.
+        self.pass_turn_s = float(spec.get("pass_turn_s", PASS_TURN_S))
+        self.pass_dwell_s = float(spec.get("pass_dwell_s", 0.0))
+        if self.pass_turn_s <= 0 or self.pass_dwell_s < 0:
+            raise ValueError("Workspace pass_turn_s must be > 0, dwell >= 0")
+        if not 0 < self.pass_speed[0] <= self.pass_speed[1]:
+            raise ValueError("Workspace pass_speed must be 0 < lo <= hi")
         if not bool((self.weights >= 0).all()) or self.weights.sum() <= 0:
             raise ValueError("Workspace weights must be >= 0, not all zero")
         curriculum = spec.get("amplitude_curriculum")
@@ -361,6 +392,8 @@ class WorkspaceReference:
         shape = torch.zeros(b, horizon, a, device=dev, dtype=dt)
 
         for i, name in enumerate(FAMILIES):
+            if name == "pass":
+                continue
             rows = (fam == i).nonzero().flatten()
             # Every family draws its parameters for the whole batch so the
             # generator advances the same way whatever the family mix.
@@ -373,26 +406,13 @@ class WorkspaceReference:
         # Unit peak displacement, so the amplitude is the peak excursion.
         peak = shape.abs().amax(dim=(1, 2)).clamp_min(EPS)
         shape = shape / peak[:, None, None]
-        stage = lim.stage
         if hold is None:
-            hold = origin / stage.gain.to(dev, dt)
-        rest = torch.zeros(b, REST_PAD, a, device=dev, dtype=dt)
-        path = torch.cat([rest, shape], 1)
-        static = path / stage.gain.to(dev, dt)
-        # The measured stage needs more than the mode's dynamic command
-        # where it responds less; the static part fits to about 1 %.
-        scale = stage.dynamic_scale(CONTENT_SPAN * freq)
-        dynamic = stage.command(path, lim.rate_hz) - static
-        unit_cmd = static + dynamic * scale[:, None, :]
-        up = (lim.cmd_hi.to(dev, dt) - hold).clamp_min(0.0)
-        down = (hold - lim.cmd_lo.to(dev, dt)).clamp_min(0.0)
-        cmd_lo = hold - COMMAND_FRACTION * down
-        cmd_hi = hold + COMMAND_FRACTION * up
+            hold = origin / lim.stage.gain.to(dev, dt)
         cap = torch.minimum(
             max_amplitude(
                 origin, shape, lim.pos_lo.to(dev, dt), lim.pos_hi.to(dev, dt)
             ),
-            max_amplitude(hold, unit_cmd, cmd_lo, cmd_hi),
+            self._command_cap(shape, hold, CONTENT_SPAN * freq),
         ).clamp(max=self._ceiling)
         floor = self.amplitude[0]
         lo = torch.full_like(cap, math.log(floor))
@@ -400,9 +420,108 @@ class WorkspaceReference:
         r = torch.rand((b,), generator=generator, device=dev, dtype=dt)
         amp = torch.where(cap >= floor, torch.exp(lo + (hi - lo) * r), cap)
         pos = origin[:, None, :] + amp[:, None, None] * shape
+        p = FAMILIES.index("pass")
+        if float(self.weights[p]) > 0:
+            rows = (fam == p).nonzero().flatten()
+            passes = self._passes(origin, hold, t, u)
+            pos[rows] = origin[rows, None, :] + passes[rows]
         self.last_families = fam
 
         return pos.to(out_dt), _central_rate(pos).to(out_dt)
+
+    def _command_cap(
+        self, shape: torch.Tensor, hold: torch.Tensor, band_hz: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Largest multiple [B] of 'shape' [B, H, A] whose estimated command,
+        with content up to 'band_hz' [B], stays within each row's share of
+        the headroom about the command 'hold' [B, A] holding its seed.
+        """
+
+        lim = self.limits
+        dev, dt = shape.device, shape.dtype
+        stage = lim.stage
+        rest = torch.zeros(
+            shape.shape[0], REST_PAD, shape.shape[2], device=dev, dtype=dt
+        )
+        path = torch.cat([rest, shape], 1)
+        static = path / stage.gain.to(dev, dt)
+        # The measured stage needs more than the mode's dynamic command
+        # where it responds less; the static part fits to about 1 %.
+        scale = stage.dynamic_scale(band_hz)
+        dynamic = stage.command(path, lim.rate_hz) - static
+        unit_cmd = static + dynamic * scale[:, None, :]
+        up = (lim.cmd_hi.to(dev, dt) - hold).clamp_min(0.0)
+        down = (hold - lim.cmd_lo.to(dev, dt)).clamp_min(0.0)
+        cmd_lo = hold - COMMAND_FRACTION * down
+        cmd_hi = hold + COMMAND_FRACTION * up
+
+        return max_amplitude(hold, unit_cmd, cmd_lo, cmd_hi)
+
+    def _passes(
+        self,
+        origin: torch.Tensor,
+        hold: torch.Tensor,
+        t: torch.Tensor,
+        u,
+    ) -> torch.Tensor:
+        """
+        Constant-speed passes [B, H, A] from each seed: out along a random
+        direction, back, and so on, at a drawn speed over a drawn length
+        inside the travel box and the command budget.
+        """
+
+        lim = self.limits
+        b = origin.shape[0]
+        dev, dt = origin.device, origin.dtype
+        e1, _, _ = _random_frame(u, b)
+        reach = torch.stack([PASS_REACH[1] * e1, PASS_REACH[0] * e1], 1)
+        room = max_amplitude(
+            origin, reach, lim.pos_lo.to(dev, dt), lim.pos_hi.to(dev, dt)
+        ).clamp(max=self._ceiling)
+        speed = torch.minimum(u(*self.pass_speed), room / PASS_MIN_LEG_S)
+        floor = self.amplitude[0]
+        shortest = (speed * PASS_MIN_LEG_S).clamp_min(floor)
+        top = torch.maximum(room, shortest)
+        length = torch.exp(u(0.0, 1.0) * torch.log(top / shortest)) * shortest
+        length = torch.minimum(length, room)
+        leg = (length / speed.clamp_min(EPS)).clamp_min(PASS_MIN_LEG_S)
+        turn, dwell = self.pass_turn_s, self.pass_dwell_s
+        if dwell > 0:
+            # Velocity in lengths per leg: each leg starts from rest, runs
+            # and stops, then the stage holds before the next leg back.
+            legs = math.ceil(float(t[-1]) / (PASS_MIN_LEG_S + dwell)) + 1
+            k = torch.arange(legs, device=dev, dtype=dt)
+            start = k[None, :] * (leg[:, None] + turn + dwell)  # [B, K]
+            sign = torch.where(k % 2 == 0, 1.0, -1.0)  # [K]
+            rel = t[None, None, :] - start[:, :, None]
+            on = _quintic(rel / turn) - _quintic(
+                (rel - leg[:, None, None]) / turn
+            )
+            w = (sign[None, :, None] * on).sum(1)
+        else:
+            # Velocity in lengths per leg: a ramp up from rest, then a
+            # reversal centred at the end of every leg.
+            w = _quintic(t / turn)[None, :].expand(b, -1)
+            legs = math.ceil(float(t[-1]) / PASS_MIN_LEG_S) + 1
+            k = torch.arange(1, legs + 1, device=dev, dtype=dt)
+            centre = k[None, :] * leg[:, None] + 0.5 * turn  # [B, K]
+            sign = torch.where(k % 2 == 1, -2.0, 2.0)  # [K]
+            turns = _quintic(
+                (t[None, None, :] - centre[:, :, None]) / turn + 0.5
+            )
+            w = w + (sign[None, :, None] * turns).sum(1)
+        progress = torch.cumsum(w, 1) / (lim.rate_hz * leg[:, None])
+        shape = progress[:, :, None] * e1[:, None, :]
+        # Where the budget cannot carry the length at this speed, the whole
+        # pass shrinks, and its speed with it.
+        cap = self._command_cap(
+            shape,
+            hold,
+            torch.full((b,), 1.0 / turn, device=dev, dtype=dt),
+        )
+
+        return torch.minimum(length, cap)[:, None, None] * shape
 
 
 def _random_frame(u, b: int):

@@ -798,6 +798,21 @@ def test_log_tracking_loss_weighs_every_scale_alike():
     assert err.grad is not None and err.grad[1] < err.grad[0]
 
 
+def test_band_command_rms_sees_only_the_ringing_band():
+    from nn_motion_control.training.control import band_command_rms
+
+    rate, n = 10_000.0, 2000
+    t = torch.arange(n) / rate
+    ring = 3.0 * torch.sin(2 * math.pi * 200.0 * t)
+    # A ramp (a move's hold command) and the encoder alias line do not
+    # count.
+    alias = 50.0 * torch.sin(2 * math.pi * 4850.0 * t)
+    ramp = 0.1 * torch.arange(n)
+    dacs = torch.stack([ring + alias + ramp, alias], dim=-1)[None]
+    got = band_command_rms(dacs.double(), rate, (150.0, 250.0))
+    assert float(got) == pytest.approx(3.0 / math.sqrt(2), rel=0.02)
+
+
 def test_command_activity_flags_a_limit_cycle():
     from nn_motion_control.training.control import command_activity
 
@@ -1120,7 +1135,7 @@ def test_hf_term_is_training_only_and_needs_a_rate(tmp_path):
         assert torch.isclose(
             hf._forward_loss(batch), plain._forward_loss(batch)
         )
-    with pytest.raises(ValueError, match="Hf_weight"):
+    with pytest.raises(ValueError, match="frequency penalties"):
         _make_trainer(tmp_path, hf_weight=1.0)
 
 
@@ -1194,6 +1209,44 @@ def test_hf_term_can_cover_holds_only(tmp_path, monkeypatch):
     t._forward_loss(batch)
     # Only the two rows whose reference never moves are penalised.
     assert seen == [2]
+
+
+def test_hf_term_weights_moving_rows_apart(tmp_path, monkeypatch):
+    import nn_motion_control.training.control as ctl
+
+    b, h = 4, 6
+    batch = (torch.zeros(b, 3, 4), torch.zeros(b, h, 1), torch.zeros(b, h, 1))
+    seen = []
+
+    def record(dacs, rate_hz, above_hz):
+        seen.append(dacs.shape[0])
+
+        return torch.ones(())
+
+    def two_holds(origin, horizon, generator=None):
+        pos = origin[:, None, :].expand(-1, horizon, -1).clone()
+        pos[2:, horizon // 2 :] += 1.0
+
+        return pos, torch.zeros_like(pos)
+
+    monkeypatch.setattr(ctl, "high_frequency_variance", record)
+    t = _make_trainer(
+        tmp_path,
+        max_horizon=h,
+        hf_weight=1.0,
+        hf_holds_only=True,
+        hf_moving_weight=0.25,
+        servo_rate_hz=10.0,
+        reference_gen=two_holds,
+    )
+    t._on_epoch_start(0)
+    t.model.train()
+    t._forward_loss(batch)
+    # Holds and moving rows are scored apart, each at its own weight.
+    assert seen == [2, 2]
+    assert torch.isclose(t._terms["hf"], torch.tensor(1.25))
+    with pytest.raises(ValueError, match="hf_holds_only"):
+        _make_trainer(tmp_path, hf_moving_weight=1.0, servo_rate_hz=10.0)
 
 
 def test_warm_start_adds_the_integral_tap_at_zero_weight(tmp_path):
@@ -1323,7 +1376,7 @@ def test_family_p95_counts_diverged_rows_as_infinite(tmp_path):
     n = 20
     rms = torch.cat([torch.ones(n - 3), torch.full((3,), math.inf)])
     zeros = torch.zeros(n)
-    t._val_rows = [(rms, zeros.long(), zeros, zeros)]
+    t._val_rows = [(rms, zeros.long(), zeros, zeros, zeros)]
     # 3 of 20 diverged is past the 95th percentile.
     assert t._log_val_families()["hold"] == math.inf
 
@@ -1467,6 +1520,55 @@ def test_robust_term_penalises_only_the_peak_above_its_target(
     assert bias.grad is not None and float(bias.grad.abs().sum()) > 0
 
 
+def test_robust_term_also_checks_rows_still_moving(tmp_path, monkeypatch):
+    import nn_motion_control.training.control as ctl
+
+    b, h = 4, 6
+    batch = (torch.zeros(b, 3, 4), torch.zeros(b, h, 1), torch.zeros(b, h, 1))
+    fast = 2 * ctl.ROBUST_MOVING_MIN_SPEED
+
+    def two_moving(origin, horizon, generator=None):
+        # Rows 1 and 3 are still moving at the end, rows 0 and 2 hold.
+        vel = torch.zeros(origin.shape[0], horizon, 1)
+        vel[1::2] = fast
+        pos = origin[:, None, :] + torch.cumsum(vel, 1)
+
+        return pos, vel
+
+    t = _make_trainer(
+        tmp_path,
+        robust_frf=_robust_frf(),
+        robust_weight=2.0,
+        robust_peak_db=6.0,
+        robust_moving_rows=8,
+        servo_rate_hz=10.0,
+        reference_gen=two_moving,
+    )
+    monkeypatch.setattr(t, "_peaks_db", lambda w: torch.tensor([0.0]))
+    seen = []
+
+    def peak(response, frf):
+        seen.append(response)
+        # 9 dB, past the target by 3, and tied to the weights.
+        return torch.tensor(9.0) + 0.0 * response.real.sum()
+
+    monkeypatch.setattr(ctl, "sensitivity_peak_db", peak)
+    t._on_epoch_start(0)
+    t.model.train()
+    t._forward_loss(batch)
+    # Only the two moving rows are linearised, each past the target by 3 dB.
+    assert len(seen) == 2
+    assert torch.isclose(t._terms["robust_moving"], torch.tensor(18.0))
+    # Its own weight, when given, replaces the holds' one.
+    t.robust_moving_weight = 0.5
+    t._terms["robust_moving"].zero_()
+    seen.clear()
+    t._forward_loss(batch)
+    assert torch.isclose(t._terms["robust_moving"], torch.tensor(4.5))
+    with pytest.raises(ValueError, match="needs the robustness term"):
+        _make_trainer(tmp_path, robust_moving_rows=2)
+
+
 def test_robust_gate_and_settings(tmp_path):
     t = _make_trainer(
         tmp_path,
@@ -1562,3 +1664,74 @@ def test_early_stopping_waits_for_the_curriculum(tmp_path, monkeypatch):
     trainer.train()
     # Patience starts counting once the curriculum is done, at epoch 5.
     assert seen == list(range(done_from + trainer.patience))
+
+
+def test_ring_term_prices_band_error_on_moving_rows(tmp_path, monkeypatch):
+    import nn_motion_control.training.control as ctl
+
+    b, h = 4, 6
+    batch = (torch.zeros(b, 3, 4), torch.zeros(b, h, 1), torch.zeros(b, h, 1))
+    seen = []
+
+    def band(x, rate_hz, band_hz):
+        seen.append((x.shape[0], band_hz))
+
+        return torch.full((x.shape[0],), 2.0)
+
+    def two_holds(origin, horizon, generator=None):
+        pos = origin[:, None, :].expand(-1, horizon, -1).clone()
+        pos[2:, horizon // 2 :] += 1.0
+
+        return pos, torch.zeros_like(pos)
+
+    monkeypatch.setattr(ctl, "band_command_rms", band)
+    t = _make_trainer(
+        tmp_path,
+        max_horizon=h,
+        ring_weight=0.5,
+        servo_rate_hz=10.0,
+        reference_gen=two_holds,
+    )
+    t._on_epoch_start(0)
+    t.model.train()
+    t._forward_loss(batch)
+    # Only the two moving rows, in both bands: 0.5 x (2^2 + 2^2).
+    assert seen == [(2, band) for band in ctl.RING_BANDS_HZ]
+    assert torch.isclose(t._terms["ring"], torch.tensor(4.0))
+    with pytest.raises(ValueError, match="Ring_weight"):
+        _make_trainer(tmp_path, ring_weight=-1.0, servo_rate_hz=10.0)
+
+
+def test_stability_every_runs_the_analysis_on_every_nth_batch(
+    tmp_path, monkeypatch
+):
+    import nn_motion_control.training.control as ctl
+
+    b, h = 4, 6
+    batch = (torch.zeros(b, 3, 4), torch.zeros(b, h, 1), torch.zeros(b, h, 1))
+    calls = []
+
+    def analysis(plant, policy, warmup, modes):
+        calls.append(1)
+        mags = torch.zeros(warmup.shape[0], modes)
+        mags[:, 0] = 1.0
+
+        return mags, torch.zeros(warmup.shape[0], 1)
+
+    monkeypatch.setattr(ctl, "closed_loop_analysis", analysis)
+    t = _make_trainer(tmp_path, stability_weight=1.0, stability_every=3)
+    t._on_epoch_start(0)
+    t.model.train()
+    margin = 1.0 - t.stability_radius
+    once = ((1.0 - t.stability_radius) / margin) ** 2
+
+    for _ in range(6):
+        t._forward_loss(batch)
+    # Two of six batches ran it, each scaled by three: the epoch's average
+    # is as if every batch had.
+    assert len(calls) == 2
+    assert torch.isclose(
+        t._terms["stability"], torch.tensor(6.0 * once), rtol=1e-3
+    )
+    with pytest.raises(ValueError, match="Stability_every"):
+        _make_trainer(tmp_path, stability_every=0)

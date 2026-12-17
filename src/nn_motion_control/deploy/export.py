@@ -124,6 +124,9 @@ def write_manifest(
         write_mem(out / "tanh_slopes.mem", ctrl.tanh_slopes, TANH_BITS)
     slots = [*fp.INPUT_FEATURES]
     slots += [f"leaky{i}" for i in range(ctrl.decay.numel())] + ["integral"]
+    lags = range(1, ctrl.history_taps + 1)
+    slots += [f"read_minus{j * ctrl.history_stride}" for j in lags]
+    slots += [f"command_minus{j * ctrl.history_stride}" for j in lags]
     manifest = {
         "schema": SCHEMA,
         "source_checkpoint": source,
@@ -159,6 +162,16 @@ def write_manifest(
             "scale_nm": ctrl.error_clip,
             "to_unit": _scale(ctrl.to_clip_unit),
             "from_unit": _scale(ctrl.from_clip_unit),
+        },
+        "history": {
+            "taps": ctrl.history_taps,
+            "stride": ctrl.history_stride,
+            "bits": fp.HISTORY_BITS,
+            "reads": "reading[k - lag] - reading[k], Q.position nm",
+            "commands": "command[k - lag] - command[k-1], Q.command counts, "
+            "the command before DAC rounding",
+            "init": "both lines start full of the first tick's reading and "
+            "the held command, so every history input starts at 0",
         },
         "inputs": {
             "slots_per_axis": slots,
@@ -229,6 +242,8 @@ VECTOR_HEADER = (
     "command (3)\n"
     "# tick lines: position (3), reference (3) in; command (3), DAC (3) out\n"
     "# position and reference Q.{pos} nm, command Q.{cmd} counts, DAC counts\n"
+    "# input history (if any) starts full of the first tick's position and "
+    "the held command\n"
 )
 
 

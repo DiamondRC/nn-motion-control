@@ -323,6 +323,19 @@ def warm_start(
     ]
     old_gain = bundle.get("integral_gain")
     adds_integral = old_gain is None and config.integral_gain is not None
+    old_history = bundle.get("history") or {"taps": 0, "stride": 1}
+    old_taps = int(old_history["taps"])
+    new_taps = int(getattr(config, "history_taps", 0))
+    new_stride = int(getattr(config, "history_stride", 1))
+    if old_taps and (
+        old_taps != new_taps or int(old_history["stride"]) != new_stride
+    ):
+        raise ValueError(
+            f"Cannot warm-start from {path}: its history {old_history} "
+            f"differs from the config's ({new_taps} taps, stride "
+            f"{new_stride})"
+        )
+    adds_history = new_taps > old_taps
     hold = bool(getattr(config, "hold_feedforward", False))
     if bundle.get("hold_feedforward", False) and not hold:
         raise ValueError(
@@ -367,20 +380,24 @@ def warm_start(
             "Warm start keeps the saved hold gain %s over the fitted one",
             np.array2string(state["hold_gain"].cpu().numpy(), precision=6),
         )
-    if added or dropped or renamed or adds_integral:
+    if added or dropped or renamed or adds_integral or adds_history:
         state = _widen_inputs(
             state,
             net.state_dict(),
-            _input_slots(carried, config, old_gain is not None),
+            _input_slots(carried, config, old_gain is not None, old_taps),
             _input_slots(
-                list(config.features), config, config.integral_gain is not None
+                list(config.features),
+                config,
+                config.integral_gain is not None,
+                new_taps,
             ),
         )
         logger.info(
-            "Warm start adds input features %s%s at zero weight, drops %s "
+            "Warm start adds input features %s%s%s at zero weight, drops %s "
             "and carries %s",
             added,
             " and the integral tap" if adds_integral else "",
+            f" and {new_taps} history taps" if adds_history else "",
             dropped,
             renamed,
         )
@@ -465,14 +482,45 @@ def fit_hold_gain(plant: Plant, frames: torch.Tensor) -> torch.Tensor:
     return gain.float()
 
 
+def history_stats(
+    plant: Plant,
+    config: ControllerConfig,
+    feat_mean: torch.Tensor,
+    feat_std: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    The normalisation [A, F] with the history inputs appended: zero mean,
+    the reading differences scaled by the per-tick velocity spread times
+    their lag, the command differences by the command's spread.
+    """
+
+    (_, vel_s), (_, cmd_s) = (
+        plant.feature_stats([name]) for name in ("velocity", "command_residual")
+    )
+    lags = torch.arange(1, config.history_taps + 1, device=vel_s.device)
+    lags = (lags * config.history_stride).to(vel_s.dtype)
+    reads = vel_s * lags[None, :]
+    commands = cmd_s.expand(-1, config.history_taps)
+    zeros = torch.zeros_like(reads)
+    means = torch.cat([feat_mean, zeros, zeros], dim=1)
+    stds = torch.cat([feat_std, reads, commands], dim=1)
+
+    return means, stds
+
+
 def _input_slots(
-    features: list[str], config: ControllerConfig, integral: bool
+    features: list[str],
+    config: ControllerConfig,
+    integral: bool,
+    history_taps: int = 0,
 ) -> list[str]:
-    # Axis-major input layout: per axis its features, the EMA taps, then
-    # the integral.
+    # Axis-major input layout: per axis its features, the EMA taps, the
+    # integral, then the reading history and the command history.
     taps = [f"tap{i}" for i in range(len(config.integral_lambdas))]
     if integral:
         taps.append("integral")
+    taps += [f"read{j}" for j in range(1, history_taps + 1)]
+    taps += [f"command{j}" for j in range(1, history_taps + 1)]
 
     return [
         f"{axis}:{name}" for axis in config.axes for name in features + taps
@@ -612,6 +660,10 @@ class ControlRun:
             column = len(self.config.features) + self.config.n_taps - 1
             feat_std = feat_std.clone()
             feat_std[:, column] = self.config.integral_limit
+        if self.config.history_taps:
+            feat_mean, feat_std = history_stats(
+                plant, self.config, feat_mean, feat_std
+            )
         hold_gain = None
         if self.config.hold_feedforward:
             if not isinstance(loaders.trn_loader, RolloutWindowLoader):
@@ -657,6 +709,7 @@ class ControlRun:
                 "row_grad_bound": float,
                 "stability_weight": float,
                 "stability_rows": int,
+                "stability_every": int,
                 "stability_radius": float,
                 "stability_relative": bool,
                 "stability_gated_curriculum": bool,
@@ -669,6 +722,8 @@ class ControlRun:
                 "hf_weight": float,
                 "hf_relative": bool,
                 "hf_holds_only": bool,
+                "hf_moving_weight": float,
+                "ring_weight": float,
                 "hf_cutoff_hz": float,
                 "gate_command_std": float,
                 "gate_family_factor": float,
@@ -678,6 +733,8 @@ class ControlRun:
                 "robust_weight": float,
                 "robust_peak_db": float,
                 "robust_rows": int,
+                "robust_moving_rows": int,
+                "robust_moving_weight": float,
                 "robust_relative": bool,
                 "gate_peak_sensitivity_db": float,
                 "gate_radius": float,

@@ -269,6 +269,40 @@ def test_controller_response_of_a_pure_integral_path():
     )
 
 
+def test_controller_response_defaults_to_a_hold_and_moves_with_its_point():
+    from nn_motion_control.control.stability import controller_response
+
+    torch.manual_seed(0)
+    net = ControllerNet(
+        3, 1, [8], [QuantSpec(32, 48), QuantSpec(32, 32)]
+    )  # fmt: skip
+    policy = NNPolicy(
+        net,
+        FeatureSpec(("error", "velocity")),
+        torch.tensor([[-5.0, 5.0]]),
+        1,
+        integral_lambdas=[0.9],
+    )
+    freqs = torch.tensor([10.0, 100.0])
+    rate = 10_000.0
+    p, u = torch.full((1, 1), 0.3), torch.full((1, 1), 0.1)
+    hold = controller_response(policy, p, u, freqs, rate)
+    spelled = controller_response(
+        policy, p, u, freqs, rate,
+        velocity=torch.zeros(1, 1), reference=p,
+        reference_velocity=torch.zeros(1, 1), taps=torch.zeros(1, 1, 1),
+    )  # fmt: skip
+    torch.testing.assert_close(hold, spelled)
+    # A point moving and lagging its reference sits elsewhere on the net.
+    moving = controller_response(
+        policy, p, u, freqs, rate,
+        velocity=torch.full((1, 1), 2.0), reference=p + 3.0,
+        reference_velocity=torch.full((1, 1), 2.0),
+        taps=torch.full((1, 1, 1), 1.0),
+    )  # fmt: skip
+    assert not torch.allclose(hold, moving)
+
+
 def test_sensitivity_peak_of_a_scalar_loop():
     from nn_motion_control.control.stability import sensitivity_peak_db
 
