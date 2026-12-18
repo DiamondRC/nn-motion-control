@@ -7,7 +7,7 @@ This page records where the deltabot work stands, what has been learned and what
 - **Deployed controller:** `v13t-band200` runs on the stage's PandA (image 0.2.3). It replaced `v13t-stage46` on 17 December after a stage trial.
 - **Plant model champion:** `deltabot_panda_10k_plant_tcn_linskip_fp32` (see `examples/deltabot/champions_system_panda_10k.json`), a TCN with a parallel least-squares linear branch, trained in strict float32.
 - **Training plant:** the modal plant `examples/deltabot/plants/modal-20261210`, exported from janus, used for all controller training since December.
-- **Stage candidate:** `v14d-e1`, a controller with input history (8 past readings and commands per axis), trained on session-style passes with the ringing penalties, under measured noise and with a penalty on 61 Hz hold ringing. It is exported and packaged as `models/v14d-e1.tar.gz` (checkpoint `runs/frozen/deltabot_panda_10k_controller_ws_v14d_e1.pth`), ready for janus screening and a stage trial. Training stopped on 18 December after its first epoch.
+- **Trialled on the stage:** `v14d-e1` (image 0.2.4), a controller with input history (8 past readings and commands per axis) trained under measured noise with ringing and hold-ringing penalties. Checkpoint `runs/frozen/deltabot_panda_10k_controller_ws_v14d_e1.pth`, export `models/v14d-e1.tar.gz`. Its 18 December stage screen is below. Whether it or band200 stays deployed is a choice between better holds and slow 3D paths (v14d) and better line tracking (band200).
 
 ## The controller lineage
 
@@ -31,6 +31,25 @@ The checkpoints are in `examples/deltabot/runs/frozen/` and the exports in `mode
 - **Encoder age is real but not the cause.** The interferometer is read every 66 microseconds, which adds lines at 303 Hz and about 4.85 kHz proportional to speed. Judge ringing in its own bands, never by a whole-band measure.
 - **Every fine-tune of v13t's architecture moved error between the two rings.** A study fitting linear controllers on the network's own inputs showed the inputs are adequate at rest, but the moving behaviour needs more than a memoryless map, hence the input history in v14.
 
+## v14d-e1 on the stage (18 December)
+
+janus screen, image 0.2.4, 34 runs with no trips. Figures are janus's run metric (RMS following error over the scored part), against band200's 16 and 17 December stage runs.
+
+| Case | v14d-e1 | band200 |
+|---|---|---|
+| Three-axis holds, x/y/z | 6.7 / 6.0 / 5.6 nm (best yet, v13t 8.6 / 6.9 / 7.6) | 7.2 / 12.8 / 10.1 nm |
+| Helices 03 to 07 (3D RMS) | 13 to 30 nm (v13t's level, 14 to 27) | 39 to 48 nm |
+| Saturation recovery, spiral_05 (3D) | 5.2 um, peak ring-up 7.5 um | 9.7 um, peak 20.6 um |
+| 18 session lines, sum | 3,803 nm | 3,327 nm |
+| Worst line | 478 nm (+z 3 mm/s) | 524 nm (-z 3 mm/s) |
+| +z lines at 0.5 / 1.5 / 3 mm/s | 202 / 272 / 478 nm | 44 / 124 / 355 nm |
+| Fast helices 00 / 01 / 02 | 366 / 836 / 840 nm | 182 / 853 / 689 nm |
+
+- **Fixed:** band200's three-axis hold weakness (y and z roughly halved, the 61 Hz energy gone, the best holds of any controller so far), its saturation ring-up, and slow 3D paths, which return to v13t's level.
+- **Worse:** +z lines at every speed ring through the whole constant-speed pass at about 310 to 340 Hz (a few hundred nm), and -x at 3 mm/s rings near 250 Hz. Both sit at or above the top of the penalised bands (70 to 90 and 150 to 250 Hz), so training never saw them. The fast helices 00 and 02 are also worse. The simulation flagged +z at 1.5 mm/s but read it as lag and understated it. The +z ring sits near the encoder-age line at 303 Hz (see below), which a controller that looks at past readings may amplify. Better: -z lines, +y lines and -x at 1.5 mm/s.
+- **Bit-exactness:** janus's exact and live shadow runs matched bit for bit. Live checking of history controllers needs the checker to skip one history span at start-up.
+- **The FPGA build** met timing (WNS +0.164 ns) with about 9,300 more flip-flops for the history lines. `nn_history` also has a `shift_line` architecture, equivalent bit for bit, that maps the lines to shift-register LUTs if the fabric gets tighter.
+
 ## band200's known weak spots
 
 Measured on the stage after deployment:
@@ -50,7 +69,7 @@ Elsewhere it wins clearly: fast spirals and cones roughly halve their error, and
 
 ## Open problems and next steps
 
-1. Screen `v14d-e1` in janus against band200 (it needs janus's bit-exact model to support the input history), then trial it on the stage. Watch +z at 1.5 mm/s, three-axis holds and the stability margin: its training stability penalty spiked although the held-out gate passed.
+1. Choose between v14d-e1 and band200 for the deployed controller (see the stage table), or close the gap. The next training run should widen the moving ring band to cover 150 to 400 Hz (`ring_bands_hz`) so the +z and -x rings are penalised, judge them in simulation with `session_lines.py` extended to that band, and warm-start from v14d-e1. Check whether the +z ring follows the 303 Hz encoder-age line, in which case encoder-age compensation (below) is the real fix.
 2. Resume training from `runs/deltabot_panda_10k_controller_tcn_workspace_v14d/..._stage47.pth` at curriculum stage 48 if more epochs are wanted. Each takes about 11 hours, over half of it in late holds (see [Running on the DGX Spark](../how-to/run-on-dgx-spark.md)).
 3. Add +x-z quadrant moves to the training references.
 4. Address saturation recovery: train or test with references that briefly exceed the actuator range.
