@@ -142,6 +142,10 @@ def report(name: str, res: dict, base: dict | None) -> None:
         line += f", lines past the bar: {over or 'none'}"
     print(line)
     print(
+        "  e_rms nm per line: "
+        + " ".join(f"{k[5:]} {r['e_rms']:.0f}" for k, r in res.items())
+    )
+    print(
         "  e80/e200 nm per line: "
         + " ".join(
             f"{k[5:]} {r['e80']:.0f}/{r['e200']:.0f}" for k, r in res.items()
