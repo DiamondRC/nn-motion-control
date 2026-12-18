@@ -31,7 +31,11 @@ from nn_motion_control.control.config import (
     build_policy,
     build_sensor,
 )
-from nn_motion_control.control.disturbance import DisturbanceSpectrum
+from nn_motion_control.control.disturbance import (
+    CommandDisturbance,
+    DisturbanceSpectrum,
+    NoisySensor,
+)
 from nn_motion_control.control.pid import PidGains
 from nn_motion_control.control.resource import score_controller
 from nn_motion_control.control.trajectories import (
@@ -677,8 +681,27 @@ class ControlRun:
         policy = build_policy(self.config, net)
         sensor = build_sensor(self.config)
         actuator = build_actuator(self.config)
-
         train = self.config.training
+        # Training rollouts may run under the stage's measured noise, so a
+        # lightly damped mode the noise excites (the y mode at 61 Hz) shows
+        # in the loss. Validation stays noise-free and comparable.
+        train_sensor, train_actuator = sensor, actuator
+        if train.get("noise_capture"):
+            spectrum = DisturbanceSpectrum.from_capture(
+                self.config.resolve_path(str(train["noise_capture"])),
+                MeasuredStage.from_dataset(
+                    self.plant_config.datafile_dir, tuple(self.config.axes)
+                ),
+                self.config.servo_rate_hz,
+                len(self.config.axes),
+            )
+            train_actuator = CommandDisturbance(spectrum, inner=actuator)
+            train_sensor = NoisySensor(spectrum.sensor_std, inner=sensor)
+            logger.info(
+                "Training rollouts run under the measured noise of %s",
+                train["noise_capture"],
+            )
+
         dtype = control_dtype(train)
         if dtype == torch.float32:
             strict_float32()
@@ -724,6 +747,9 @@ class ControlRun:
                 "hf_holds_only": bool,
                 "hf_moving_weight": float,
                 "ring_weight": float,
+                "ring_bands_hz": list,
+                "ring_hold_weight": float,
+                "ring_hold_bands_hz": list,
                 "hf_cutoff_hz": float,
                 "gate_command_std": float,
                 "gate_family_factor": float,
@@ -758,6 +784,8 @@ class ControlRun:
             ),
             sensor=sensor,
             actuator=actuator,
+            train_sensor=train_sensor,
+            train_actuator=train_actuator,
             stability_plant=stability_plant,
             hold_scorer=self._hold_scorer(full_plant, loaders.val_loader),
             robust_frf=(

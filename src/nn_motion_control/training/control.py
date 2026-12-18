@@ -14,7 +14,7 @@ import copy
 import logging
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import cast
 
 import torch
@@ -120,6 +120,9 @@ VAL_RING_BAND_HZ = (150.0, 250.0)
 # The bands the ringing penalty prices on moving rows: the coupled x/z mode
 # (about 70-80 Hz in closed loop) and the ~200 Hz ring.
 RING_BANDS_HZ = ((70.0, 90.0), (150.0, 250.0))
+# The band the ringing penalty prices on holds: the lightly damped y mode
+# near 61 Hz, which holds under noise excite.
+RING_HOLD_BANDS_HZ = ((50.0, 70.0),)
 # The checkpoint consistency check holds this many validation seeds for
 # this many steps, with the in-memory controller and with the saved one.
 CHECK_ROWS = 64
@@ -368,6 +371,8 @@ class ControlTrainer(Trainer):
         hw_mode: str = "uniform",
         sensor=None,
         actuator=None,
+        train_sensor=None,
+        train_actuator=None,
         growth_weight: float = 0.0,
         growth_perturb: float = DEFAULT_GROWTH_PERTURB,
         growth_fraction: float = DEFAULT_GROWTH_FRACTION,
@@ -396,6 +401,9 @@ class ControlTrainer(Trainer):
         hf_holds_only: bool = False,
         hf_moving_weight: float = 0.0,
         ring_weight: float = 0.0,
+        ring_bands_hz: Sequence[Sequence[float]] = RING_BANDS_HZ,
+        ring_hold_weight: float = 0.0,
+        ring_hold_bands_hz: Sequence[Sequence[float]] = RING_HOLD_BANDS_HZ,
         gate_command_std: float | None = None,
         servo_rate_hz: float | None = None,
         gate_family_factor: float | None = None,
@@ -442,6 +450,12 @@ class ControlTrainer(Trainer):
         self.tracking_scale = tracking_scale
         self.sensor = sensor
         self.actuator = actuator
+        # Training rollouts' own models (the measured noise on top), None
+        # meaning the same as validation's.
+        self.train_sensor = sensor if train_sensor is None else train_sensor
+        self.train_actuator = (
+            actuator if train_actuator is None else train_actuator
+        )
         # Closed-loop stability along the tracked trajectory: a rerun of
         # part of the batch from a slightly offset start, penalised when
         # the offset grows (see perturbation_growth).
@@ -584,12 +598,25 @@ class ControlTrainer(Trainer):
         if ring_weight < 0:
             raise ValueError("Ring_weight must be >= 0")
         self.ring_weight = ring_weight
+        self.ring_bands_hz = [(float(a), float(b)) for a, b in ring_bands_hz]
+        # The same on hold rows, in their own bands: a hold rings only where
+        # something excites it, so this wants training under measured noise.
+        if ring_hold_weight < 0:
+            raise ValueError("Ring_hold_weight must be >= 0")
+        self.ring_hold_weight = ring_hold_weight
+        self.ring_hold_bands_hz = [
+            (float(a), float(b)) for a, b in ring_hold_bands_hz
+        ]
         rate = servo_rate_hz or (
             controller_config.servo_rate_hz if controller_config else None
         )
-        if (
-            hf_weight > 0 or hf_moving_weight > 0 or ring_weight > 0
-        ) and not rate:
+        frequency_terms = (
+            hf_weight,
+            hf_moving_weight,
+            ring_weight,
+            ring_hold_weight,
+        )
+        if any(w > 0 for w in frequency_terms) and not rate:
             raise ValueError("The frequency penalties need the servo rate")
         self.servo_rate_hz = float(rate) if rate else None
         # The gate can also require the held-out holds to be quiet: median
@@ -717,6 +744,7 @@ class ControlTrainer(Trainer):
             "offset": torch.zeros((), device=self.device),
             "hf": torch.zeros((), device=self.device),
             "ring": torch.zeros((), device=self.device),
+            "ring_hold": torch.zeros((), device=self.device),
             "robust": torch.zeros((), device=self.device),
             "peak": torch.zeros((), device=self.device),
             "robust_moving": torch.zeros((), device=self.device),
@@ -842,8 +870,10 @@ class ControlTrainer(Trainer):
             self.policy,
             self._cur_h,
             reference_velocity=ref_v,
-            sensor=self.sensor,
-            actuator=self.actuator,
+            sensor=self.train_sensor if self.model.training else self.sensor,
+            actuator=(
+                self.train_actuator if self.model.training else self.actuator
+            ),
             row_grad_bound=self.row_grad_bound if self.model.training else None,
         )
 
@@ -1004,19 +1034,27 @@ class ControlTrainer(Trainer):
             self._terms["peak_moving"] += moving.detach().float().mean()
             loss = loss + term
         # Added last, so the tracking log and running mean never see it.
-        if self.ring_weight > 0 and self.model.training:
+        ring_terms = (
+            ("ring", self.ring_weight, self.ring_bands_hz, False),
+            ("ring_hold", self.ring_hold_weight, self.ring_hold_bands_hz, True),
+        )
+
+        for key, weight, bands, on_holds in ring_terms:
+            if weight <= 0 or not self.model.training:
+                continue
             ref = reference[:b]
-            moving = rows & ~(ref == ref[:, :1]).flatten(1).all(dim=1)
-            if bool(moving.any()):
-                err = ref[moving] - positions[:b][moving]
-                rate = float(self.servo_rate_hz or 0)
-                ring = sum(
-                    band_command_rms(err, rate, band).pow(2)
-                    for band in RING_BANDS_HZ
-                )
-                term = self.ring_weight * cast(torch.Tensor, ring).mean()
-                self._terms["ring"] += term.detach().float()
-                loss = loss + term
+            still = (ref == ref[:, :1]).flatten(1).all(dim=1)
+            picked = rows & (still if on_holds else ~still)
+            if not bool(picked.any()):
+                continue
+            err = ref[picked] - positions[:b][picked]
+            rate = float(self.servo_rate_hz or 0)
+            ring = sum(
+                band_command_rms(err, rate, band).pow(2) for band in bands
+            )
+            term = weight * cast(torch.Tensor, ring).mean()
+            self._terms[key] += term.detach().float()
+            loss = loss + term
         groups = [(rows, self.hf_weight)]
         if self.hf_holds_only:
             ref = reference[:b]
@@ -1146,9 +1184,9 @@ class ControlTrainer(Trainer):
             "Train terms: tracking %.4g, growth %.4g, stability %.4g "
             "(radius %.6f; equilibrium %.4g, predicted offset %.4g), high "
             "frequency %.4g, robustness %.4g (peak sensitivity %.1f dB), "
-            "moving robustness %.4g (peak %.1f dB), ringing %.4g, rows "
-            "dropped as diverged %.1f%% (mean per batch, horizon %d, growth "
-            "judged from %d)",
+            "moving robustness %.4g (peak %.1f dB), ringing %.4g, hold "
+            "ringing %.4g, rows dropped as diverged %.1f%% (mean per batch, "
+            "horizon %d, growth judged from %d)",
             float(self._terms["tracking"].item()) / n,
             float(self._terms["growth"].item()) / n,
             float(self._terms["stability"].item()) / n,
@@ -1161,6 +1199,7 @@ class ControlTrainer(Trainer):
             float(self._terms["robust_moving"].item()) / n,
             float(self._terms["peak_moving"].item()) / n,
             float(self._terms["ring"].item()) / n,
+            float(self._terms["ring_hold"].item()) / n,
             PERCENT * float(self._terms["dropped"].item()) / n,
             self._cur_h,
             self.growth_min_horizon,

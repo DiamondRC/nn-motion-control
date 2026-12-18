@@ -247,6 +247,17 @@ def _seeds(
     return picked[0], picked[1]
 
 
+def validation_seeds(
+    cfg: ControllerConfig, plant_cfg: RunConfiguration, plant: Plant, device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    The suite's validation seeds, near rest and far from it (ROWS of each):
+    quiescent windows for scripts that roll controllers out from holds.
+    """
+
+    return _seeds(cfg, plant_cfg, plant, device)
+
+
 def _limits(
     cfg: ControllerConfig, plant_cfg: RunConfiguration, spec: dict
 ) -> WorkspaceLimits:

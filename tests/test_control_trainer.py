@@ -1735,3 +1735,49 @@ def test_stability_every_runs_the_analysis_on_every_nth_batch(
     )
     with pytest.raises(ValueError, match="Stability_every"):
         _make_trainer(tmp_path, stability_every=0)
+
+
+def test_ring_hold_term_prices_its_own_bands_on_held_rows(
+    tmp_path, monkeypatch
+):
+    import nn_motion_control.training.control as ctl
+
+    b, h = 4, 6
+    batch = (torch.zeros(b, 3, 4), torch.zeros(b, h, 1), torch.zeros(b, h, 1))
+    seen = []
+
+    def band(x, rate_hz, band_hz):
+        seen.append((x.shape[0], band_hz))
+
+        return torch.full((x.shape[0],), 3.0)
+
+    def two_holds(origin, horizon, generator=None):
+        pos = origin[:, None, :].expand(-1, horizon, -1).clone()
+        pos[2:, horizon // 2 :] += 1.0
+
+        return pos, torch.zeros_like(pos)
+
+    monkeypatch.setattr(ctl, "band_command_rms", band)
+    t = _make_trainer(
+        tmp_path,
+        max_horizon=h,
+        ring_hold_weight=2.0,
+        ring_hold_bands_hz=[[55.0, 65.0]],
+        servo_rate_hz=10.0,
+        reference_gen=two_holds,
+    )
+    t._on_epoch_start(0)
+    t.model.train()
+    t._forward_loss(batch)
+    # Only the two held rows, in the hold band: 2 x 3^2.
+    assert seen == [(2, (55.0, 65.0))]
+    assert torch.isclose(t._terms["ring_hold"], torch.tensor(18.0))
+
+
+def test_training_rollouts_use_their_own_noise_models(tmp_path):
+    marker = object()
+    t = _make_trainer(tmp_path, train_sensor=marker)
+    assert t.train_sensor is marker
+    assert t.sensor is None
+    plain = _make_trainer(tmp_path)
+    assert plain.train_sensor is plain.sensor
